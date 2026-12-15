@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Local ADB client for the AgentDisplay V1 research image."""
 import argparse
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import re
 import struct
 import subprocess
 import sys
+import time
 import uuid
 
 PNG = b"\x89PNG\r\n\x1a\n"
@@ -34,8 +36,11 @@ def read_frame(stream):
     metadata_size, image_size = struct.unpack(">II", first + read_exact(stream, 7))
     if not 0 < metadata_size <= MAX_META or image_size > MAX_PNG:
         raise ValueError("Invalid AgentDisplay frame size")
-    metadata = json.loads(read_exact(stream, metadata_size))
-    image = read_exact(stream, image_size)
+    return decode_frame(read_exact(stream, metadata_size), read_exact(stream, image_size))
+
+
+def decode_frame(metadata_bytes, image):
+    metadata = json.loads(metadata_bytes)
     if not isinstance(metadata, dict) or metadata.get("protocol") != 1:
         raise ValueError("Unsupported AgentDisplay protocol")
     if image:
@@ -43,7 +48,18 @@ def read_frame(stream):
             raise ValueError("Invalid AgentDisplay PNG")
         if struct.unpack(">II", image[16:24]) != (metadata["width"], metadata["height"]):
             raise ValueError("PNG and observation dimensions disagree")
+    metadata["hostReceivedNs"] = time.monotonic_ns()
     return metadata, image
+
+
+async def read_async_frame(stream):
+    first = await stream.read(1)
+    if not first:
+        return None
+    metadata_size, image_size = struct.unpack(">II", first + await stream.readexactly(7))
+    if not 0 < metadata_size <= MAX_META or image_size > MAX_PNG:
+        raise ValueError("Invalid AgentDisplay frame size")
+    return decode_frame(await stream.readexactly(metadata_size), await stream.readexactly(image_size))
 
 
 class Client:
@@ -51,12 +67,12 @@ class Client:
         self.adb = [adb, "-s", serial]
         self.serial = serial
 
-    def run(self, *args, timeout=15):
+    def run(self, *args, timeout=15, stdin=None):
         import shlex
         # ADB joins remote argv via a shell. Quote each remote argument, including app names.
         if args[0] == "shell":
-            args = ("shell", shlex.join(args[1:]))
-        result = subprocess.run(self.adb + list(args), capture_output=True,
+            args = ("shell", "-T", shlex.join(args[1:]))
+        result = subprocess.run(self.adb + list(args), capture_output=True, input=stdin,
                                 timeout=timeout, check=False)
         if result.returncode:
             message = result.stderr.decode(errors="replace").strip()
@@ -74,11 +90,17 @@ class Client:
         if handle["adbSerial"] != self.serial:
             raise ValueError("Handle belongs to a different ADB serial")
         generation = str(uuid.UUID(handle["generation"]))
-        token = str(uuid.UUID(handle["ownerToken"]))
-        return ["cmd", "display", "agentdisplay", operation, generation, token, *map(str, args)]
+        return ["cmd", "display", "agentdisplay", operation, generation, *map(str, args)]
+
+    @staticmethod
+    def auth(handle):
+        return (str(uuid.UUID(handle["ownerToken"])) + "\n").encode("ascii")
 
     def command(self, operation, handle, *args):
-        return self.run("shell", *self.arguments(operation, handle, *args))
+        return self.run("shell", *self.arguments(operation, handle, *args), stdin=self.auth(handle))
+
+    def journal(self, handle, after=0):
+        return json.loads(self.command("journal", handle, after))
 
     def status(self, handle):
         data = json.loads(self.command("status", handle))
@@ -130,11 +152,14 @@ class Client:
             raise ValueError("Action correlation failed")
         return result
 
-    def subscribe(self, handle, seconds):
+    def subscribe(self, handle, seconds, after=0):
         import shlex
-        remote = shlex.join(self.arguments("subscribe", handle, seconds))
-        with subprocess.Popen(self.adb + ["shell", "-T", remote], stdout=subprocess.PIPE) as proc:
+        remote = shlex.join(self.arguments("subscribe", handle, seconds, after))
+        with subprocess.Popen(self.adb + ["shell", "-T", remote], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as proc:
             try:
+                proc.stdin.write(self.auth(handle))
+                proc.stdin.close()
                 while (frame := read_frame(proc.stdout)) is not None:
                     self.check_target(frame[0], handle)
                     yield frame
@@ -147,6 +172,34 @@ class Client:
                         proc.wait(timeout=3)
                     except subprocess.TimeoutExpired:
                         proc.kill()
+
+
+    async def watch(self, handle, seconds, after):
+        import shlex
+        remote = shlex.join(self.arguments("subscribe", handle, seconds, after))
+        proc = await asyncio.create_subprocess_exec(
+            *self.adb, "shell", "-T", remote, stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE)
+        try:
+            proc.stdin.write(self.auth(handle))
+            await proc.stdin.drain()
+            proc.stdin.close()
+            while (frame := await read_async_frame(proc.stdout)) is not None:
+                self.check_target(frame[0], handle)
+                yield frame
+            if await asyncio.wait_for(proc.wait(), 5):
+                raise RuntimeError("AgentDisplay subscription ended with an error")
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(proc.wait(), 3)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
 
 
 def print_json(data):
@@ -207,6 +260,9 @@ def main():
     entry.add_argument("--source")
     subscribe = commands.add_parser("subscribe")
     subscribe.add_argument("--seconds", type=int, default=30)
+    subscribe.add_argument("--after-revision", type=int, default=0)
+    journal = commands.add_parser("journal")
+    journal.add_argument("--after-revision", type=int, default=0)
     subscribe.add_argument("--output", type=Path, required=True)
     opts = parser.parse_args()
 
@@ -244,8 +300,10 @@ def main():
             print_json(result)
             if result["dispatchStatus"] != "INPUT_FINISHED":
                 raise SystemExit(2)
+        case "journal":
+            print_json(client.journal(handle, opts.after_revision))
         case "subscribe":
-            for frame in client.subscribe(handle, opts.seconds):
+            for frame in client.subscribe(handle, opts.seconds, opts.after_revision):
                 print_json(save_frame(frame, opts.output))
 
 

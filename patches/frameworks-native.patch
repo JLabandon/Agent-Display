@@ -14,6 +14,19 @@ index 4a52174..6ae071e 100644
      if (what & DisplayState::eLayerStackChanged) {
          if (!(permissions & layer_state_t::Permission::ACCESS_SURFACE_FLINGER)) {
              what &= ~DisplayState::eLayerStackChanged;
+diff --git a/libs/gui/aidl/android/gui/DisplayCaptureArgs.aidl b/libs/gui/aidl/android/gui/DisplayCaptureArgs.aidl
+index e00a2df..b984fa4 100644
+--- a/libs/gui/aidl/android/gui/DisplayCaptureArgs.aidl
++++ b/libs/gui/aidl/android/gui/DisplayCaptureArgs.aidl
+@@ -29,5 +29,8 @@ parcelable DisplayCaptureArgs {
+     int width = 0;
+     // The length of the render area when we screenshot
+     int height = 0;
++
++    // Pairs of visible layer ID and minimum frame number. System-server research capture only.
++    long[] agentFrameBounds = {};
+ }
+ 
 diff --git a/services/surfaceflinger/DisplayDevice.h b/services/surfaceflinger/DisplayDevice.h
 index d25bb6a..ca191b0 100644
 --- a/services/surfaceflinger/DisplayDevice.h
@@ -36,7 +49,7 @@ index d25bb6a..ca191b0 100644
      DisplayId getId() const;
  
 diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
-index c448169..bb8146c 100644
+index c448169..68830b2 100644
 --- a/services/surfaceflinger/SurfaceFlinger.cpp
 +++ b/services/surfaceflinger/SurfaceFlinger.cpp
 @@ -3067,6 +3067,11 @@ SurfaceFlinger::RefreshArgsPartition SurfaceFlinger::addOutputsToRefreshArgs(
@@ -61,3 +74,81 @@ index c448169..bb8146c 100644
              refreshArgs.outputs.push_back(display->getCompositionDisplay());
          }
      }
+@@ -7832,6 +7838,13 @@ void SurfaceFlinger::captureDisplay(const DisplayCaptureArgs& args,
+         return;
+     }
+ 
++    if (!args.agentFrameBounds.empty()
++        && (IPCThreadState::self()->getCallingUid() != AID_SYSTEM
++            || args.agentFrameBounds.size() > 32 || (args.agentFrameBounds.size() & 1))) {
++        invokeScreenCaptureError(PERMISSION_DENIED, captureListener);
++        return;
++    }
++
+     if (!args.displayToken) {
+         ALOGD("Invalid display token to captureDisplay");
+         invokeScreenCaptureError(BAD_VALUE, captureListener);
+@@ -7872,6 +7885,7 @@ void SurfaceFlinger::captureDisplay(const DisplayCaptureArgs& args,
+                                           captureArgs.captureMode == CaptureMode::RequireOptimized,
+                                   .debugName = "ScreenCapture"};
+ 
++    screenshotArgs.agentFrameBounds = args.agentFrameBounds;
+     captureScreenCommon(screenshotArgs, static_cast<ui::PixelFormat>(captureArgs.pixelFormat),
+                         captureListener);
+ }
+@@ -8030,6 +8044,32 @@ SurfaceFlinger::setScreenshotSnapshotsAndDisplayState(ScreenshotArgs& args,
+                     return base::unexpected<status_t>(layersResult.error());
+                 }
+                 args.layers = std::move(layersResult.value());
++                if (!args.agentFrameBounds.empty() && !args.agentCaptureOnly) {
++                    return base::unexpected<status_t>(PERMISSION_DENIED);
++                }
++                for (size_t i = 0; i < args.agentFrameBounds.size(); i += 2) {
++                    const int64_t layerId = args.agentFrameBounds[i];
++                    const int64_t minFrame = args.agentFrameBounds[i + 1];
++                    if (layerId <= 0 || minFrame <= 0) {
++                        return base::unexpected<status_t>(BAD_VALUE);
++                    }
++                    const auto match = std::find_if(args.layers.begin(), args.layers.end(),
++                            [layerId, minFrame](const auto& candidate) {
++                                const auto& snap = *candidate.second->mSnapshot;
++                                return snap.sequence == layerId && snap.isVisible &&
++                                        snap.externalTexture != nullptr &&
++                                        snap.frameNumber >= static_cast<uint64_t>(minFrame);
++                            });
++                    if (match == args.layers.end()) {
++                        SFTRACE_FORMAT_INSTANT("AgentDisplay#captureBoundMissing layer=%" PRId64
++                                               " frame=%" PRId64, layerId, minFrame);
++                        return base::unexpected<status_t>(WOULD_BLOCK);
++                    }
++                    const auto& captured = *match->second->mSnapshot;
++                    SFTRACE_FORMAT_INSTANT("AgentDisplay#captureBound layer=%" PRId64
++                                           " minimum=%" PRId64 " captured=%" PRIu64,
++                                           layerId, minFrame, captured.frameNumber);
++                }
+                 args.hasProtectedLayer = layersHasProtectedLayer(args.layers);
+                 const bool hasProtectedOrDisallowedSecureLayers = args.hasProtectedLayer ||
+                         (!args.isSecure && layersHasSecureLayer(args.layers));
+@@ -8367,6 +8407,7 @@ status_t SurfaceFlinger::setScreenshotDisplayState(ScreenshotArgs& args) {
+         args.debugName.append(", ").append(display->getDisplayName());
+         args.debugName.append(" (").append(to_string(display->getId())).append(")");
+         args.displayIdVariant = display->getDisplayIdVariant();
++        args.agentCaptureOnly = display->isAgentCaptureOnly();
+         return OK;
+     }
+     ALOGD("Display state not found");
+diff --git a/services/surfaceflinger/SurfaceFlinger.h b/services/surfaceflinger/SurfaceFlinger.h
+index 3fa85ea..d8c740f 100644
+--- a/services/surfaceflinger/SurfaceFlinger.h
++++ b/services/surfaceflinger/SurfaceFlinger.h
+@@ -928,6 +928,10 @@ private:
+         // List of all layer snapshots that are included in the screenshot
+         std::vector<std::pair<Layer*, sp<LayerFE>>> layers;
+ 
++        // For guarded screenshots, validate these pairs against the actual snapshot used.
++        std::vector<int64_t> agentFrameBounds{};
++        bool agentCaptureOnly{false};
++
+         // If true, the layers in ScreenshotArgs.layers contains a protected layer.
+         bool hasProtectedLayer{false};
+ 
