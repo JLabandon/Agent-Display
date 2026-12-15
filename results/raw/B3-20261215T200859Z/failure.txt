@@ -1,0 +1,1 @@
+Initial B3 attempt stopped at host log retrieval due to incorrect logcat -T timestamp quoting. Device APK installation succeeded. No measurement phases were recorded.

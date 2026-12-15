@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Local ADB client for the AgentDisplay V1 research image."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import uuid
+
+PNG = b"\x89PNG\r\n\x1a\n"
+MAX_META = 64 * 1024
+MAX_PNG = 16 * 1024 * 1024
+COMPONENT = re.compile(r"[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+\Z")
+IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+
+
+def read_exact(stream, size):
+    result = bytearray()
+    while len(result) < size:
+        chunk = stream.read(size - len(result))
+        if not chunk:
+            raise EOFError("Incomplete AgentDisplay response")
+        result.extend(chunk)
+    return bytes(result)
+
+
+def read_frame(stream):
+    first = stream.read(1)
+    if not first:
+        return None
+    metadata_size, image_size = struct.unpack(">II", first + read_exact(stream, 7))
+    if not 0 < metadata_size <= MAX_META or image_size > MAX_PNG:
+        raise ValueError("Invalid AgentDisplay frame size")
+    metadata = json.loads(read_exact(stream, metadata_size))
+    image = read_exact(stream, image_size)
+    if not isinstance(metadata, dict) or metadata.get("protocol") != 1:
+        raise ValueError("Unsupported AgentDisplay protocol")
+    if image:
+        if len(image) < 24 or not image.startswith(PNG) or image[12:16] != b"IHDR":
+            raise ValueError("Invalid AgentDisplay PNG")
+        if struct.unpack(">II", image[16:24]) != (metadata["width"], metadata["height"]):
+            raise ValueError("PNG and observation dimensions disagree")
+    return metadata, image
+
+
+class Client:
+    def __init__(self, adb, serial):
+        self.adb = [adb, "-s", serial]
+        self.serial = serial
+
+    def run(self, *args, timeout=15):
+        import shlex
+        # ADB joins remote argv via a shell. Quote each remote argument, including app names.
+        if args[0] == "shell":
+            args = ("shell", shlex.join(args[1:]))
+        result = subprocess.run(self.adb + list(args), capture_output=True,
+                                timeout=timeout, check=False)
+        if result.returncode:
+            message = result.stderr.decode(errors="replace").strip()
+            raise RuntimeError(message or "ADB command failed")
+        return result.stdout
+
+    def create(self, width=720, height=1280, density=320, gate=True, suspend=True):
+        handle = json.loads(self.run("shell", "cmd", "display", "agentdisplay", "create",
+                                     str(width), str(height), str(density),
+                                     str(int(gate)), str(int(suspend))))
+        handle["adbSerial"] = self.serial
+        return handle
+
+    def arguments(self, operation, handle, *args):
+        if handle["adbSerial"] != self.serial:
+            raise ValueError("Handle belongs to a different ADB serial")
+        generation = str(uuid.UUID(handle["generation"]))
+        token = str(uuid.UUID(handle["ownerToken"]))
+        return ["cmd", "display", "agentdisplay", operation, generation, token, *map(str, args)]
+
+    def command(self, operation, handle, *args):
+        return self.run("shell", *self.arguments(operation, handle, *args))
+
+    def status(self, handle):
+        data = json.loads(self.command("status", handle))
+        self.check_target(data, handle)
+        return data
+
+    def release(self, handle):
+        return json.loads(self.command("release", handle))
+
+    def launch(self, handle, component, extras=()):
+        if not COMPONENT.fullmatch(component):
+            raise ValueError("Expected package/.Activity")
+        state = self.status(handle)
+        result = self.run("shell", "am", "start", "-W", "--user", str(state["userId"]),
+                          "--display", str(state["displayId"]), "-n", component, *extras,
+                          timeout=25).decode(errors="replace")
+        if "Status: ok" not in result or "Error:" in result:
+            raise RuntimeError(result.strip() or "Activity did not start")
+        return {"displayId": state["displayId"], "component": component, "activityManager": result}
+
+    @staticmethod
+    def check_target(metadata, handle):
+        if metadata.get("generation") != handle["generation"] or (
+                "displayId" in metadata and metadata["displayId"] != handle["displayId"]):
+            raise ValueError("Cross-display or obsolete response")
+
+    def pull(self, handle, timeout_ms=2000, after=None):
+        import io
+        args = [uuid.uuid4().hex, timeout_ms]
+        if after:
+            args.append(after)
+        stream = io.BytesIO(self.command("pull", handle, *args))
+        frame = read_frame(stream)
+        if frame is None or not frame[1] or stream.read(1):
+            raise ValueError("Expected one Pull observation")
+        self.check_target(frame[0], handle)
+        if frame[0].get("requestId") != args[0] or frame[0].get("trigger") != "PULL":
+            raise ValueError("Pull request correlation failed")
+        return frame
+
+    def act(self, handle, x, y, source=None):
+        return self.send_input(handle, source, "tap", x, y)
+
+    def send_input(self, handle, source, kind, *payload):
+        action = uuid.uuid4().hex
+        result = json.loads(self.command("act", handle, action, source or "-", kind, *payload))
+        self.check_target(result, handle)
+        if result["actionId"] != action:
+            raise ValueError("Action correlation failed")
+        return result
+
+    def subscribe(self, handle, seconds):
+        import shlex
+        remote = shlex.join(self.arguments("subscribe", handle, seconds))
+        with subprocess.Popen(self.adb + ["shell", "-T", remote], stdout=subprocess.PIPE) as proc:
+            try:
+                while (frame := read_frame(proc.stdout)) is not None:
+                    self.check_target(frame[0], handle)
+                    yield frame
+                if proc.wait(timeout=5):
+                    raise RuntimeError("AgentDisplay subscription ended with an error")
+            finally:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+
+
+def print_json(data):
+    print(json.dumps(data, ensure_ascii=False), flush=True)
+
+
+def save_frame(frame, directory):
+    metadata, png = frame
+    if png:
+        directory.mkdir(parents=True, exist_ok=True)
+        identifier = metadata["observationId"]
+        if not IDENTIFIER.fullmatch(identifier):
+            raise ValueError("Invalid observation ID")
+        path = directory / (identifier + ".png")
+        with path.open("xb") as file:
+            file.write(png)
+        metadata = {**metadata, "imagePath": str(path)}
+    return metadata
+
+
+def write_handle(path, handle):
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+        json.dump(handle, file)
+        file.write("\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--adb", default=os.environ.get("ADB", "adb"))
+    parser.add_argument("--serial", required=True)
+    parser.add_argument("--handle", type=Path, required=True)
+    commands = parser.add_subparsers(dest="command", required=True)
+    create = commands.add_parser("create")
+    create.add_argument("--width", type=int, default=720)
+    create.add_argument("--height", type=int, default=1280)
+    create.add_argument("--density", type=int, default=320)
+    create.add_argument("--ungated", action="store_true")
+    create.add_argument("--always-draw", action="store_true")
+    commands.add_parser("status")
+    commands.add_parser("release")
+    launch = commands.add_parser("launch")
+    launch.add_argument("component")
+    pull = commands.add_parser("pull")
+    pull.add_argument("--output", type=Path, required=True)
+    pull.add_argument("--after")
+    pull.add_argument("--deadline-ms", type=int, default=2000)
+    act = commands.add_parser("act")
+    act.add_argument("x", type=float)
+    act.add_argument("y", type=float)
+    act.add_argument("--source")
+    swipe = commands.add_parser("swipe")
+    for coordinate in ("x", "y", "end_x", "end_y"):
+        swipe.add_argument(coordinate, type=float)
+    swipe.add_argument("--duration-ms", type=int, default=300)
+    swipe.add_argument("--source")
+    entry = commands.add_parser("text")
+    entry.add_argument("value")
+    entry.add_argument("--source")
+    subscribe = commands.add_parser("subscribe")
+    subscribe.add_argument("--seconds", type=int, default=30)
+    subscribe.add_argument("--output", type=Path, required=True)
+    opts = parser.parse_args()
+
+    client = Client(opts.adb, opts.serial)
+    if opts.command == "create":
+        handle = client.create(opts.width, opts.height, opts.density,
+                               gate=not opts.ungated, suspend=not opts.always_draw)
+        try:
+            write_handle(opts.handle, handle)
+        except Exception:
+            client.release(handle)
+            raise
+        print_json({key: value for key, value in handle.items() if key != "ownerToken"})
+        return
+
+    handle = json.loads(opts.handle.read_text())
+    match opts.command:
+        case "status":
+            print_json(client.status(handle))
+        case "release":
+            print_json(client.release(handle))
+            opts.handle.unlink()
+        case "launch":
+            print_json(client.launch(handle, opts.component))
+        case "pull":
+            print_json(save_frame(client.pull(handle, opts.deadline_ms, opts.after), opts.output))
+        case "act" | "swipe" | "text":
+            if opts.command == "act":
+                result = client.act(handle, opts.x, opts.y, opts.source)
+            elif opts.command == "swipe":
+                result = client.send_input(handle, opts.source, "swipe",
+                                           opts.x, opts.y, opts.end_x, opts.end_y, opts.duration_ms)
+            else:
+                result = client.send_input(handle, opts.source, "text", opts.value)
+            print_json(result)
+            if result["dispatchStatus"] != "INPUT_FINISHED":
+                raise SystemExit(2)
+        case "subscribe":
+            for frame in client.subscribe(handle, opts.seconds):
+                print_json(save_frame(frame, opts.output))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (EOFError, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+        sys.exit(str(error))

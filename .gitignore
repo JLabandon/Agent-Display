@@ -1,0 +1,12 @@
+.work/
+build/out/
+__pycache__/
+*.pyc
+*.apk
+*.jks
+*.trace
+*.perfetto-trace
+.DS_Store
+build/*.log
+*.apk.idsig
+*.handle.json

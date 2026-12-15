@@ -1,0 +1,17 @@
+{
+  "frameworks/base": {
+    "commit": "45034f0663f960d9ee5fb0a101a4732b71f6e2f4",
+    "branch": "android16-qpr2-release",
+    "url": "https://android.googlesource.com/platform/frameworks/base"
+  },
+  "frameworks/native": {
+    "commit": "fcbde2bcff56ca1d7bec9cabf8bdca5e288bf103",
+    "branch": "android16-qpr2-release",
+    "url": "https://android.googlesource.com/platform/frameworks/native"
+  },
+  "manifest": {
+    "commit": "ee1f70e8abb9a6ef756469c3bbdea490e0a656cd",
+    "branch": "android16-qpr2-release",
+    "url": "https://android.googlesource.com/platform/manifest"
+  }
+}

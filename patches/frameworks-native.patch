@@ -1,0 +1,63 @@
+diff --git a/libs/gui/LayerState.cpp b/libs/gui/LayerState.cpp
+index 4a52174..6ae071e 100644
+--- a/libs/gui/LayerState.cpp
++++ b/libs/gui/LayerState.cpp
+@@ -497,6 +497,11 @@ void DisplayState::merge(const DisplayState& other) {
+ }
+ 
+ void DisplayState::sanitize(int32_t permissions) {
++    // Display flags control input routing and capture-only output. Restrict full replacement
++    // of this field to the same privileged callers that can configure the display layer stack.
++    if (!(permissions & layer_state_t::Permission::ACCESS_SURFACE_FLINGER)) {
++        what &= ~DisplayState::eFlagsChanged;
++    }
+     if (what & DisplayState::eLayerStackChanged) {
+         if (!(permissions & layer_state_t::Permission::ACCESS_SURFACE_FLINGER)) {
+             what &= ~DisplayState::eLayerStackChanged;
+diff --git a/services/surfaceflinger/DisplayDevice.h b/services/surfaceflinger/DisplayDevice.h
+index d25bb6a..ca191b0 100644
+--- a/services/surfaceflinger/DisplayDevice.h
++++ b/services/surfaceflinger/DisplayDevice.h
+@@ -82,7 +82,7 @@ class DisplayDevice : public RefBase {
+ public:
+     constexpr static float sDefaultMinLumiance = 0.0;
+     constexpr static float sDefaultMaxLumiance = 500.0;
+-    enum { eReceivesInput = 0x01 };
++    enum { eReceivesInput = 0x01, eAgentCaptureOnly = 0x02 };
+ 
+     explicit DisplayDevice(DisplayDeviceCreationArgs& args);
+ 
+@@ -131,6 +131,7 @@ public:
+     const Rect& getOrientedDisplaySpaceRect() const;
+     ui::LayerStack getLayerStack() const;
+     bool receivesInput() const { return mFlags & eReceivesInput; }
++    bool isAgentCaptureOnly() const { return isVirtual() && (mFlags & eAgentCaptureOnly); }
+ 
+     DisplayId getId() const;
+ 
+diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
+index c448169..bb8146c 100644
+--- a/services/surfaceflinger/SurfaceFlinger.cpp
++++ b/services/surfaceflinger/SurfaceFlinger.cpp
+@@ -3067,6 +3067,11 @@ SurfaceFlinger::RefreshArgsPartition SurfaceFlinger::addOutputsToRefreshArgs(
+         if (!display->isVirtual()) {
+             continue;
+         }
++        if (display->isAgentCaptureOnly()) {
++            SFTRACE_FORMAT_INSTANT("AgentDisplay#skipRegularOutput id=%" PRIu64,
++                                   display->getId().value);
++            continue;
++        }
+ 
+         const Fps refreshRate = display->getAdjustedRefreshRate();
+         if (refreshRate.isValid() &&
+@@ -4727,7 +4732,8 @@ void SurfaceFlinger::buildWindowInfos(std::vector<WindowInfo>& outWindowInfos,
+ void SurfaceFlinger::updateCursorAsync() {
+     compositionengine::CompositionRefreshArgs refreshArgs;
+     for (const auto& [_, display] : FTL_FAKE_GUARD(mStateLock, mDisplays)) {
+-        if (asHalDisplayId(display->getDisplayIdVariant())) {
++        if (!display->isAgentCaptureOnly() &&
++            asHalDisplayId(display->getDisplayIdVariant())) {
+             refreshArgs.outputs.push_back(display->getCompositionDisplay());
+         }
+     }

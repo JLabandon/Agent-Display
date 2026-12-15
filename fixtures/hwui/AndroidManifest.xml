@@ -1,0 +1,12 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.jlab.agentdisplay.tests">
+    <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="35"/>
+    <application android:label="AgentDisplay HWUI Probe" android:debuggable="true"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar.Fullscreen">
+        <activity android:name=".Main" android:exported="true"/>
+        <activity android:name=".Probe" android:exported="true" android:allowEmbedded="true"/>
+        <activity android:name=".Workload" android:exported="true" android:allowEmbedded="true"
+            android:launchMode="standard"/>
+        <receiver android:name=".Control" android:exported="true" android:permission="android.permission.DUMP"/>
+    </application>
+</manifest>

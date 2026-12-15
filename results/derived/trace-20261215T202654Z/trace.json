@@ -1,0 +1,10 @@
+{
+  "device": "emulator-5554",
+  "variant": "B0 B1(30Hz) B2 W2 smoke",
+  "duration_config_ms": 65000,
+  "size_bytes": 15995164,
+  "sha256": "87cc876f24e83afc7ddd0c3b6724afee8f6fc7dead5bb3ee43d03571318e80f5",
+  "raw_location": "build/out/vd-smoke.perfetto-trace",
+  "timebase": "guest BOOTTIME, fixture elapsedRealtimeNanos",
+  "upload": "local trace only; CSV summaries tracked"
+}

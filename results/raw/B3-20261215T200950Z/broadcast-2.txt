@@ -1,0 +1,2 @@
+Broadcasting: Intent { flg=0x400000 cmp=dev.jlab.agentdisplay.tests/.Control (has extras) }
+Broadcast completed: result=0

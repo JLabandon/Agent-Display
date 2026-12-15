@@ -1,0 +1,10 @@
+{
+  "ro.build.fingerprint": "google/sdk_gphone64_arm64/emu64a:16/BE2A.250530.026.D1/13818094:user/release-keys",
+  "ro.build.type": "user",
+  "ro.debuggable": "0",
+  "ro.product.cpu.abi": "arm64-v8a",
+  "ro.build.version.sdk": "36",
+  "serial": "emulator-5554",
+  "avd": "Mobile-Agent-test",
+  "apk_sha256": "429987fa5d88a3c450cc639b9760751a7f850046c71614ba14076f251d76644e"
+}

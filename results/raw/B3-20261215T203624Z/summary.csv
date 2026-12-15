@@ -1,0 +1,4 @@
+phase,drawing_enabled,duration_s,ticks,draws,sink,ack,pause,stop
+1,1,2.721888876,76,85,39,1,0,0
+2,0,2.751395085,78,108,1,1,0,0
+3,1,2.740040877,79,86,31,1,0,0

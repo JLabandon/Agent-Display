@@ -1,0 +1,3 @@
+phase,seconds,business,sink,ack,pause,stop
+1,4.142049169,3,6,0,1,1
+2,0.704094917,6,12,1,0,0

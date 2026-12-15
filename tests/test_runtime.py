@@ -1,0 +1,60 @@
+"""Transport regressions that run without an AOSP image."""
+import io
+import json
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime"))
+from agentdisplay import Client, PNG, read_frame, write_handle
+
+
+def wire(metadata, image=b""):
+    body = json.dumps({"protocol": 1, **metadata}).encode()
+    return struct.pack(">II", len(body), len(image)) + body + image
+
+
+class Transport(unittest.TestCase):
+    def test_separate_ready_delivery_and_failure(self):
+        image = PNG + b"\0\0\0\rIHDR" + struct.pack(">II", 720, 1280)
+        stream = io.BytesIO(wire({"type": "READY"}) + wire({
+            "trigger": "PUSH", "width": 720, "height": 1280, "eventRevision": 1
+        }, image) + wire({"freshnessStatus": "FAILED"}))
+        self.assertEqual(read_frame(stream)[0]["type"], "READY")
+        self.assertEqual(read_frame(stream)[1], image)
+        self.assertEqual(read_frame(stream)[0]["freshnessStatus"], "FAILED")
+        self.assertIsNone(read_frame(stream))
+
+    def test_truncated_and_oversized_frame(self):
+        with self.assertRaises(EOFError):
+            read_frame(io.BytesIO(wire({"type": "READY"})[:-1]))
+        with self.assertRaises(ValueError):
+            read_frame(io.BytesIO(struct.pack(">II", 2**20, 0)))
+
+    def test_reject_wrong_dimensions(self):
+        image = PNG + b"\0\0\0\rIHDR" + struct.pack(">II", 1, 1)
+        with self.assertRaises(ValueError):
+            read_frame(io.BytesIO(wire({"width": 720, "height": 1280}, image)))
+
+    def test_reject_wrong_display_generation_and_serial(self):
+        handle = {"displayId": 1, "generation": "A", "adbSerial": "first"}
+        for bad in ({"displayId": 2, "generation": "A"}, {"displayId": 1, "generation": "B"}):
+            with self.assertRaises(ValueError):
+                Client.check_target(bad, handle)
+        with self.assertRaises(ValueError):
+            Client("adb", "second").arguments("pull", handle)
+
+    def test_handle_mode_and_exclusive_create(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "session.json"
+            write_handle(target, {"ownerToken": "a"})
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            with self.assertRaises(FileExistsError):
+                write_handle(target, {"ownerToken": "b"})
+            self.assertEqual(json.loads(target.read_text()), {"ownerToken": "a"})
+
+
+if __name__ == "__main__":
+    unittest.main()
