@@ -1,6 +1,6 @@
 diff --git a/core/java/android/view/AgentDisplayViewState.java b/core/java/android/view/AgentDisplayViewState.java
 new file mode 100644
-index 00000000..f1d4782a
+index 00000000..d1606b52
 --- /dev/null
 +++ b/core/java/android/view/AgentDisplayViewState.java
 @@ -0,0 +1,125 @@
@@ -111,7 +111,7 @@ index 00000000..f1d4782a
 +            return true;
 +        }
 +        final boolean actionable = view.isClickable() || view.isLongClickable()
-+                || view.isFocusable() || view.isContextClickable();
++                || view.isFocusable() || view.isContextClickable() || view.hasAgentTouchListener();
 +        if (actionable && view.getGlobalVisibleRect(rect)) {
 +            final String fields = path + ":" + view.getId() + ":" + rect.flattenToString()
 +                    + ":" + view.isEnabled() + ":" + view.isClickable() + ":"
@@ -165,15 +165,16 @@ index 8ee6ea22..50d28f0d 100644
       * Returns a combination of flags that describe the capabilities of the display.
       *
 diff --git a/core/java/android/view/IWindowSession.aidl b/core/java/android/view/IWindowSession.aidl
-index c26611c3..d02be9aa 100644
+index c26611c3..3a79f553 100644
 --- a/core/java/android/view/IWindowSession.aidl
 +++ b/core/java/android/view/IWindowSession.aidl
-@@ -374,4 +374,6 @@ interface IWindowSession {
+@@ -374,4 +374,7 @@ interface IWindowSession {
       */
      oneway void notifyImeWindowVisibilityChangedFromClient(IWindow window, boolean visible,
              in ImeTracker.Token statsToken);
 +    /** Reports a non-semantic native View structure snapshot, scoped to this window. */
-+    oneway void reportAgentViewStructure(IWindow window, String structure, long sourceNs);
++    oneway void reportAgentViewStructure(IWindow window, long epoch, long sequence,
++            String structure, long sourceNs);
  }
 diff --git a/core/java/android/view/SurfaceControl.java b/core/java/android/view/SurfaceControl.java
 index a95dc9c9..be604311 100644
@@ -190,19 +191,29 @@ index a95dc9c9..be604311 100644
      /**
       * Display power mode off: used while blanking the screen.
 diff --git a/core/java/android/view/View.java b/core/java/android/view/View.java
-index 959a4f39..4ef4730d 100644
+index 959a4f39..8b1b94c1 100644
 --- a/core/java/android/view/View.java
 +++ b/core/java/android/view/View.java
-@@ -18675,7 +18675,17 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
-      * @param mask Constant indicating the bit range that should be changed
-      */
-     @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.P, trackingBug = 115609023)
+@@ -18668,6 +18668,16 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+                 && (sCanFocusZeroSized || !isLayoutValid() || hasSize());
+     }
+ 
 +    private void notifyAgentStructureChanged() {
 +        if (mAttachInfo != null) {
 +            mAttachInfo.mViewRootImpl.scheduleAgentStructureSnapshot();
 +        }
 +    }
 +
++    boolean hasAgentTouchListener() {
++        return mListenerInfo != null && mListenerInfo.mOnTouchListener != null;
++    }
++
+     /**
+      * Set flags controlling behavior of this view.
+      *
+@@ -18676,6 +18686,10 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+      */
+     @UnsupportedAppUsage(maxTargetSdk = Build.VERSION_CODES.P, trackingBug = 115609023)
      void setFlags(int flags, int mask) {
 +        if (((mViewFlags ^ flags) & mask & (VISIBILITY_MASK | ENABLED_MASK | CLICKABLE
 +                | LONG_CLICKABLE | FOCUSABLE | CONTEXT_CLICKABLE)) != 0) {
@@ -211,7 +222,7 @@ index 959a4f39..4ef4730d 100644
          final boolean accessibilityEnabled =
                  AccessibilityManager.getInstance(mContext).isEnabled();
          final boolean oldIncludeForAccessibility =
-@@ -19392,6 +19402,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+@@ -19392,6 +19406,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
       */
      @RemotableViewMethod
      public void setRotation(float rotation) {
@@ -221,7 +232,7 @@ index 959a4f39..4ef4730d 100644
          if (rotation != getRotation()) {
              // Double-invalidation is necessary to capture view's old and new areas
              invalidateViewProperty(true, false);
-@@ -19439,6 +19452,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+@@ -19439,6 +19456,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
       */
      @RemotableViewMethod
      public void setRotationY(float rotationY) {
@@ -231,7 +242,7 @@ index 959a4f39..4ef4730d 100644
          if (rotationY != getRotationY()) {
              invalidateViewProperty(true, false);
              mRenderNode.setRotationY(rotationY);
-@@ -19485,6 +19501,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+@@ -19485,6 +19505,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
       */
      @RemotableViewMethod
      public void setRotationX(float rotationX) {
@@ -241,7 +252,7 @@ index 959a4f39..4ef4730d 100644
          if (rotationX != getRotationX()) {
              invalidateViewProperty(true, false);
              mRenderNode.setRotationX(rotationX);
-@@ -19523,6 +19542,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+@@ -19523,6 +19546,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
       */
      @RemotableViewMethod
      public void setScaleX(float scaleX) {
@@ -251,7 +262,7 @@ index 959a4f39..4ef4730d 100644
          if (scaleX != getScaleX()) {
              scaleX = sanitizeFloatPropertyValue(scaleX, "scaleX");
              invalidateViewProperty(true, false);
-@@ -19562,6 +19584,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+@@ -19562,6 +19588,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
       */
      @RemotableViewMethod
      public void setScaleY(float scaleY) {
@@ -261,7 +272,7 @@ index 959a4f39..4ef4730d 100644
          if (scaleY != getScaleY()) {
              scaleY = sanitizeFloatPropertyValue(scaleY, "scaleY");
              invalidateViewProperty(true, false);
-@@ -19792,6 +19817,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+@@ -19792,6 +19821,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
       */
      @RemotableViewMethod
      public void setAlpha(@FloatRange(from=0.0, to=1.0) float alpha) {
@@ -271,7 +282,7 @@ index 959a4f39..4ef4730d 100644
          ensureTransformationInfo();
          if (mTransformationInfo.mAlpha != alpha) {
              setAlphaInternal(alpha);
-@@ -20317,6 +20345,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+@@ -20317,6 +20349,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
       */
      @RemotableViewMethod
      public void setTranslationX(float translationX) {
@@ -281,7 +292,7 @@ index 959a4f39..4ef4730d 100644
          if (translationX != getTranslationX()) {
              mPrivateFlags4 |= PFLAG4_HAS_MOVED;
              invalidateViewProperty(true, false);
-@@ -20354,6 +20385,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+@@ -20354,6 +20389,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
       */
      @RemotableViewMethod
      public void setTranslationY(float translationY) {
@@ -291,7 +302,7 @@ index 959a4f39..4ef4730d 100644
          if (translationY != getTranslationY()) {
              mPrivateFlags4 |= PFLAG4_HAS_MOVED;
              invalidateViewProperty(true, false);
-@@ -20383,6 +20417,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+@@ -20383,6 +20421,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
       */
      @RemotableViewMethod
      public void setTranslationZ(float translationZ) {
@@ -301,7 +312,7 @@ index 959a4f39..4ef4730d 100644
          if (translationZ != getTranslationZ()) {
              translationZ = sanitizeFloatPropertyValue(translationZ, "translationZ");
              invalidateViewProperty(true, false);
-@@ -20980,6 +21017,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
+@@ -20980,6 +21021,9 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
       * @param y the y position to scroll to
       */
      public void scrollTo(int x, int y) {
@@ -312,10 +323,10 @@ index 959a4f39..4ef4730d 100644
              int oldX = mScrollX;
              int oldY = mScrollY;
 diff --git a/core/java/android/view/ViewRootImpl.java b/core/java/android/view/ViewRootImpl.java
-index fa1c190e..985faae2 100644
+index fa1c190e..98378565 100644
 --- a/core/java/android/view/ViewRootImpl.java
 +++ b/core/java/android/view/ViewRootImpl.java
-@@ -2467,6 +2467,43 @@ public final class ViewRootImpl implements ViewParent,
+@@ -2467,6 +2467,64 @@ public final class ViewRootImpl implements ViewParent,
          mInsetsController.onControlsChanged(controls);
      }
  
@@ -323,13 +334,26 @@ index fa1c190e..985faae2 100644
 +    private int mAgentFrameRequests;
 +    private int mAgentWatchedDisplay = Display.INVALID_DISPLAY;
 +    private boolean mAgentExternalProducer = true;
++    private long mAgentStructureEpoch;
++    private long mAgentStructureSequence;
 +    private long mAgentStructureSourceNs;
++    private volatile int mAgentProducerSerial;
++    private int mAgentProducerLayer = -1;
++    private boolean mAgentProducerReusedLayer;
++    private AgentDisplayViewState.Reply mAgentPendingFrame;
 +    private boolean mAgentStructureScheduled;
 +    private String mAgentLastStructure;
-+    private final Runnable mAgentStructureSnapshot = this::publishAgentStructure;
++    private final Runnable mAgentStructureSnapshot = () -> {
++        if (mLayoutRequested) {
++            // The next successful layout will schedule a stable snapshot.
++            mAgentStructureScheduled = false;
++        } else {
++            publishAgentStructure();
++        }
++    };
 +
 +    void scheduleAgentStructureSnapshot() {
-+        if (mAgentWatchedDisplay == Display.INVALID_DISPLAY
++        if (Thread.currentThread() != mThread || mAgentWatchedDisplay == Display.INVALID_DISPLAY
 +                || mAgentStructureScheduled || !mAdded) {
 +            return;
 +        }
@@ -349,17 +373,25 @@ index fa1c190e..985faae2 100644
 +        if (!digest.equals(mAgentLastStructure)) {
 +            mAgentLastStructure = digest;
 +            try {
-+                mWindowSession.reportAgentViewStructure(mWindow, digest, mAgentStructureSourceNs);
++                mWindowSession.reportAgentViewStructure(mWindow, mAgentStructureEpoch,
++                        ++mAgentStructureSequence, digest, mAgentStructureSourceNs);
 +            } catch (RemoteException ignored) {
 +                // Window session teardown supersedes this snapshot.
 +            }
 +        }
 +    }
 +
++    private void commitAgentStructure() {
++        if (mAgentStructureScheduled && !mLayoutRequested) {
++            mHandler.removeCallbacks(mAgentStructureSnapshot);
++            publishAgentStructure();
++        }
++    }
++
      private final DisplayListener mDisplayListener = new DisplayListener() {
          @Override
          public void onDisplayChanged(int displayId) {
-@@ -2474,6 +2511,12 @@ public final class ViewRootImpl implements ViewParent,
+@@ -2474,6 +2532,12 @@ public final class ViewRootImpl implements ViewParent,
                  Slog.i(mTag, "Received onDisplayChanged - " + mView);
              }
              if (mView != null && mDisplay.getDisplayId() == displayId) {
@@ -372,7 +404,7 @@ index fa1c190e..985faae2 100644
                  final int oldDisplayState = mAttachInfo.mDisplayState;
                  final int newDisplayState = mDisplay.getState();
                  if (mExtraDisplayListenerLogging) {
-@@ -2531,6 +2574,12 @@ public final class ViewRootImpl implements ViewParent,
+@@ -2531,6 +2595,12 @@ public final class ViewRootImpl implements ViewParent,
  
          // Get new instance of display based on current display adjustments. It may be updated later
          // if moving between the displays also involved a configuration change.
@@ -385,7 +417,18 @@ index fa1c190e..985faae2 100644
          updateInternalDisplay(displayId, mView.getResources());
          mImeFocusController.onMovedToDisplay();
          mAttachInfo.mDisplayState = mDisplay.getState();
-@@ -4291,6 +4340,7 @@ public final class ViewRootImpl implements ViewParent,
+@@ -2854,6 +2924,10 @@ public final class ViewRootImpl implements ViewParent,
+         if (mBlastBufferQueue != null) {
+             mBlastBufferQueue.destroy();
+         }
++        final int newLayer = mSurfaceControl.getLayerId();
++        mAgentProducerReusedLayer = mAgentProducerLayer == newLayer;
++        mAgentProducerLayer = newLayer;
++        mAgentProducerSerial++;
+         mBlastBufferQueue = new BLASTBufferQueue(mTag, true /* updateDestinationFrame */);
+         // If we create and destroy BBQ without recreating the SurfaceControl, we can end up
+         // queuing buffers on multiple apply tokens causing out of order buffer submissions. We
+@@ -4291,6 +4365,7 @@ public final class ViewRootImpl implements ViewParent,
                  || mAttachInfo.mRecomputeGlobalAttributes;
          if (didLayout) {
              performLayout(lp, mWidth, mHeight);
@@ -393,7 +436,7 @@ index fa1c190e..985faae2 100644
  
              // By this point all views have been sized and positioned
              // We can compute the transparent area
-@@ -5545,6 +5595,96 @@ public final class ViewRootImpl implements ViewParent,
+@@ -5545,6 +5620,168 @@ public final class ViewRootImpl implements ViewParent,
          });
      }
  
@@ -402,29 +445,69 @@ index fa1c190e..985faae2 100644
 +        final AgentDisplayViewState.Reply reply = new AgentDisplayViewState.Reply(descriptor);
 +        if (!mHandler.post(() -> {
 +            final int displayId = mDisplay.getDisplayId();
-+            final boolean frame = (displayId + ":frame").equals(parameters);
-+            final boolean watch = (displayId + ":watch").equals(parameters);
-+            final boolean unwatch = (displayId + ":unwatch").equals(parameters);
-+            if (unwatch) {
-+                mAgentWatchedDisplay = Display.INVALID_DISPLAY;
-+                mAgentLastStructure = null;
-+                mHandler.removeCallbacks(mAgentStructureSnapshot);
-+                mAgentStructureScheduled = false;
++            final String[] command = parameters == null ? new String[0] : parameters.split(":");
++            if (command.length != 3 || !Integer.toString(displayId).equals(command[0])) {
++                reply.send("DENIED");
++                return;
++            }
++            final long epoch;
++            try {
++                epoch = Long.parseLong(command[2]);
++            } catch (NumberFormatException ignored) {
++                reply.send("DENIED");
++                return;
++            }
++            if ("unwatch".equals(command[1])) {
++                if (mAgentStructureEpoch == epoch) {
++                    mAgentWatchedDisplay = Display.INVALID_DISPLAY;
++                    mAgentLastStructure = null;
++                    mAgentExternalProducer = true;
++                    mHandler.removeCallbacks(mAgentStructureSnapshot);
++                    mAgentStructureScheduled = false;
++                }
 +                reply.send("UNWATCHED");
 +                return;
 +            }
-+            if ((!frame && !watch) || mView == null
++            if (mView == null || !mAdded
 +                    || (mWindowAttributes.flags & WindowManager.LayoutParams.FLAG_SECURE) != 0) {
 +                reply.send("DENIED");
 +                return;
 +            }
-+            if (watch) {
++            if ("watch".equals(command[1])) {
++                if (epoch <= mAgentStructureEpoch) {
++                    reply.send("OLD_EPOCH");
++                    return;
++                }
 +                mAgentWatchedDisplay = displayId;
++                mAgentStructureEpoch = epoch;
++                mAgentStructureSequence = 0;
 +                mAgentStructureSourceNs = SystemClock.elapsedRealtimeNanos();
 +                mAgentLastStructure = null;
 +                mHandler.removeCallbacks(mAgentStructureSnapshot);
 +                publishAgentStructure();
-+                reply.send("WATCHING");
++                reply.send("WATCHING:" + epoch + ":" + mAgentStructureSequence);
++                return;
++            }
++            if (mAgentWatchedDisplay != displayId || mAgentStructureEpoch != epoch) {
++                reply.send("ENROLLMENT_PENDING");
++                return;
++            }
++            // Commands run on the target UI looper. A requested layout must be committed
++            // before a structure read can be used to authorize input or a verified capture.
++            if ("barrier".equals(command[1])) {
++                if (mLayoutRequested) {
++                    reply.send("LAYOUT_PENDING");
++                    return;
++                }
++                mAgentStructureSourceNs = SystemClock.elapsedRealtimeNanos();
++                mHandler.removeCallbacks(mAgentStructureSnapshot);
++                publishAgentStructure();
++                reply.send("STRUCTURE:" + epoch + ":" + mAgentStructureSequence
++                        + ":" + mAgentProducerLayer + ":" + mAgentProducerSerial);
++                return;
++            }
++            if (!"frame".equals(command[1])) {
++                reply.send("DENIED");
 +                return;
 +            }
 +            if (!isHardwareEnabled() || mBlastBufferQueue == null
@@ -433,51 +516,19 @@ index fa1c190e..985faae2 100644
 +                reply.send("UNSUPPORTED");
 +                return;
 +            }
-+            final int layerId = mSurfaceControl.getLayerId();
-+            if (layerId <= 0) {
-+                reply.send("NO_SURFACE");
++            if (mAgentPendingFrame != null) {
++                reply.send("FRAME_BUSY");
 +                return;
 +            }
 +            mAgentFrameRequests++;
++            mAgentPendingFrame = reply;
 +            final Runnable timeout = () -> reply.send("TIMEOUT");
 +            reply.onComplete = () -> mHandler.post(() -> {
 +                mHandler.removeCallbacks(timeout);
++                if (mAgentPendingFrame == reply) mAgentPendingFrame = null;
 +                mAgentFrameRequests--;
 +            });
 +            mHandler.postDelayed(timeout, 1100);
-+            // The listener rides on the same BLAST transaction as the produced buffer.
-+            // A direct transaction apply without a buffer never satisfies this barrier.
-+            registerRtFrameCallback(new FrameDrawingCallback() {
-+                @Override
-+                public void onFrameDraw(long frame) {}
-+
-+                @Override
-+                public HardwareRenderer.FrameCommitCallback onFrameDraw(int syncResult, long frame) {
-+                    if ((syncResult
-+                            & (SYNC_LOST_SURFACE_REWARD_IF_FOUND | SYNC_CONTEXT_IS_STOPPED)) != 0
-+                            || reply.isDone() || mBlastBufferQueue == null) {
-+                        reply.send("NO_SURFACE");
-+                        return null;
-+                    }
-+                    final var bufferQueued = new java.util.concurrent.CompletableFuture<Boolean>();
-+                    try (Transaction marker = new Transaction()) {
-+                        marker.addTransactionCommittedListener(Runnable::run,
-+                                () -> bufferQueued.thenAccept(queued -> {
-+                                    if (queued) {
-+                                        reply.send("BLAST_COMMIT:" + layerId + ":" + frame
-+                                                + ":" + SystemClock.elapsedRealtimeNanos());
-+                                    }
-+                                }));
-+                        mergeWithNextTransaction(marker, frame);
-+                    }
-+                    return queued -> {
-+                        bufferQueued.complete(queued);
-+                        if (!queued) {
-+                            reply.send("NO_BUFFER");
-+                        }
-+                    };
-+                }
-+            });
 +            mFullRedrawNeeded = true;
 +            mAttachInfo.mThreadedRenderer.forceDrawNextFrame();
 +            mView.invalidate();
@@ -487,13 +538,79 @@ index fa1c190e..985faae2 100644
 +        }
 +    }
 +
++    private void registerAgentDrawEvidence() {
++        final int display = mDisplay.getDisplayId();
++        final AgentDisplayViewState.Reply reply = mAgentPendingFrame;
++        mAgentPendingFrame = null;
++        final boolean trace = Trace.isTagEnabled(Trace.TRACE_TAG_VIEW);
++        final boolean enrolled = display == mAgentWatchedDisplay;
++        if ((!enrolled && !(trace && display == Display.DEFAULT_DISPLAY))
++                || !isHardwareEnabled() || mBlastBufferQueue == null) {
++            if (reply != null) reply.send("NO_SURFACE");
++            return;
++        }
++        final int layer = mSurfaceControl.getLayerId();
++        final int producer = mAgentProducerSerial;
++        final long epoch = mAgentStructureEpoch;
++        final long sequence = mAgentStructureSequence;
++        final BLASTBufferQueue queue = mBlastBufferQueue;
++        final boolean proof = enrolled && reply != null && !reply.isDone() && !mAgentExternalProducer
++                && !mAgentProducerReusedLayer && !mLayoutRequested && layer > 0 && sequence > 0
++                && (mWindowAttributes.flags & WindowManager.LayoutParams.FLAG_SECURE) == 0;
++        if (reply != null && !proof) reply.send("FRAME_SCOPE_UNKNOWN");
++        if (!proof && !trace) return;
++        registerRtFrameCallback(new FrameDrawingCallback() {
++            @Override
++            public void onFrameDraw(long frame) {}
++
++            @Override
++            public HardwareRenderer.FrameCommitCallback onFrameDraw(int syncResult, long frame) {
++                if ((syncResult & (SYNC_LOST_SURFACE_REWARD_IF_FOUND | SYNC_CONTEXT_IS_STOPPED)) != 0
++                        || producer != mAgentProducerSerial) {
++                    if (proof) reply.send("NO_SURFACE");
++                    return null;
++                }
++                final var queued = proof ? new java.util.concurrent.CompletableFuture<Boolean>() : null;
++                if (proof) {
++                    try (Transaction marker = new Transaction()) {
++                        marker.addTransactionCommittedListener(Runnable::run,
++                                () -> queued.thenAccept(produced -> {
++                                    if (produced && producer == mAgentProducerSerial) {
++                                        reply.send("BLAST_COMMIT:" + layer + ":" + frame
++                                                + ":" + SystemClock.elapsedRealtimeNanos()
++                                                + ":" + epoch + ":" + sequence + ":" + producer);
++                                    } else {
++                                        reply.send("PRODUCER_CHANGED");
++                                    }
++                                }));
++                        // The regular ViewRoot sync path also uses the RT frame number to
++                        // merge into this queue's next buffer transaction.
++                        queue.mergeWithNextTransaction(marker, frame);
++                    }
++                }
++                return produced -> {
++                    if (trace && produced) {
++                        Trace.instant(Trace.TRACE_TAG_VIEW, "AgentDisplay#bufferProduced d=" + display
++                                + " l=" + layer + " p=" + producer + " f=" + frame);
++                    }
++                    if (proof) {
++                        queued.complete(produced);
++                        if (!produced) reply.send("NO_BUFFER");
++                    }
++                };
++            }
++        });
++    }
++
      private boolean performDraw(@Nullable SurfaceSyncGroup surfaceSyncGroup) {
          mLastPerformDrawSkippedReason = null;
          if (mAttachInfo.mDisplayState == Display.STATE_OFF && !mReportNextDraw) {
-@@ -5559,6 +5699,17 @@ public final class ViewRootImpl implements ViewParent,
+@@ -5559,6 +5796,19 @@ public final class ViewRootImpl implements ViewParent,
              return false;
          }
  
++        commitAgentStructure();
++
 +        if (mDisplay.isAgentRenderingSuspended() && mAgentFrameRequests == 0
 +                && isHardwareEnabled() && !mReportNextDraw && surfaceSyncGroup == null
 +                && !mHasPendingTransactions && !mSyncBuffer && !isInWMSRequestedSync()
@@ -508,7 +625,19 @@ index fa1c190e..985faae2 100644
          if (mLastDrawScreenOff) {
              logAndTrace("Resumed drawing after screen turned on");
              mLastDrawScreenOff = false;
-@@ -10329,6 +10480,9 @@ public final class ViewRootImpl implements ViewParent,
+@@ -5571,6 +5821,11 @@ public final class ViewRootImpl implements ViewParent,
+         Trace.traceBegin(Trace.TRACE_TAG_VIEW, "draw-" + mTag);
+ 
+         addFrameCommitCallbackIfNeeded();
++        if (mAgentWatchedDisplay != Display.INVALID_DISPLAY || mAgentPendingFrame != null
++                || (mDisplay.getDisplayId() == Display.DEFAULT_DISPLAY
++                && Trace.isTagEnabled(Trace.TRACE_TAG_VIEW))) {
++            registerAgentDrawEvidence();
++        }
+ 
+         boolean usingAsyncReport;
+ 
+@@ -10329,6 +10584,9 @@ public final class ViewRootImpl implements ViewParent,
              mInsetsController.onControlsChanged(null);
  
              mAdded = false;
@@ -518,7 +647,7 @@ index fa1c190e..985faae2 100644
              AnimationHandler.removeRequestor(this);
          }
          handleSyncRequestWhenNoAsyncDraw(mActiveSurfaceSyncGroup, mHasPendingTransactions,
-@@ -12010,6 +12164,14 @@ public final class ViewRootImpl implements ViewParent,
+@@ -12010,6 +12268,14 @@ public final class ViewRootImpl implements ViewParent,
          @Override
          public void executeCommand(String command, String parameters, ParcelFileDescriptor out) {
              final ViewRootImpl viewAncestor = mViewAncestor.get();
@@ -868,10 +997,10 @@ index 00000000..5b35690c
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayEvents.java b/services/core/java/com/android/server/display/AgentDisplayEvents.java
 new file mode 100644
-index 00000000..62c49837
+index 00000000..3404eeef
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayEvents.java
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,30 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -899,7 +1028,8 @@ index 00000000..62c49837
 +public interface AgentDisplayEvents {
 +    boolean tracks(int displayId);
 +    void windows(int displayId, List<AgentWindow> windows, long sourceNs);
-+    void widget(int displayId, IBinder window, String structure, long sourceNs);
++    void widget(int displayId, IBinder window, long epoch, long sequence,
++            String structure, long sourceNs);
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayJournal.java b/services/core/java/com/android/server/display/AgentDisplayJournal.java
 new file mode 100644
@@ -969,10 +1099,10 @@ index 00000000..4055086e
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayService.java b/services/core/java/com/android/server/display/AgentDisplayService.java
 new file mode 100644
-index 00000000..b9d0ade1
+index 00000000..90e944a5
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayService.java
-@@ -0,0 +1,1265 @@
+@@ -0,0 +1,1426 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -1077,6 +1207,7 @@ index 00000000..b9d0ade1
 +            work -> new Thread(work, "AgentDisplay-enroll"));
 +
 +    private Handler mControlDrain;
++    private final AtomicLong mNextWindowEpoch = new AtomicLong();
 +
 +    private static final class Control {
 +        final IVirtualDisplayCallback callback = new IVirtualDisplayCallback.Stub() {
@@ -1110,7 +1241,7 @@ index 00000000..b9d0ade1
 +        final boolean suspend;
 +        final ReentrantLock producer = new ReentrantLock(true);
 +        final AgentDisplayJournal journal = new AgentDisplayJournal(HISTORY);
-+        final Map<IBinder, String> widgets = new HashMap<>();
++        final Map<IBinder, AgentDisplayWindowEpoch> widgets = new HashMap<>();
 +        List<AgentWindow> windows = List.of();
 +        String config;
 +        boolean sourceOverflow;
@@ -1142,8 +1273,12 @@ index 00000000..b9d0ade1
 +        }
 +    }
 +
++    private record WindowVersion(AgentDisplayWindowEpoch.Stamp stamp, int layer, int producer) {}
++
++    private record Enrollment(AgentWindow window, AgentDisplayWindowEpoch source) {}
++
 +    private record Snapshot(String config, List<AgentWindow> windows, boolean supported,
-+            DisplayInfo info) {}
++            DisplayInfo info, Map<IBinder, WindowVersion> versions) {}
 +
 +    private record ObservationRef(long revision, boolean verified) {}
 +
@@ -1202,10 +1337,15 @@ index 00000000..b9d0ade1
 +    public void windows(int displayId, List<AgentWindow> windows, long sourceNs) {
 +        final Session session = mTracked.get(displayId);
 +        if (session == null) return;
-+        final List<AgentWindow> added = new ArrayList<>();
-+        final List<AgentWindow> removed = new ArrayList<>();
++        updateWindows(session, windows, sourceNs, false);
++    }
++
++    private void updateWindows(Session session, List<AgentWindow> windows, long sourceNs,
++            boolean initial) {
++        final List<Enrollment> added = new ArrayList<>();
++        final List<Enrollment> removed = new ArrayList<>();
 +        synchronized (session) {
-+            if (session.closed) return;
++            if (session.closed || (initial && session.sourceCallbacks != 0)) return;
 +            session.sourceCallbacks++;
 +            if (windows.size() > MAX_WINDOWS) {
 +                sourceOverflow(session);
@@ -1217,15 +1357,17 @@ index 00000000..b9d0ade1
 +                if (permittedWindow(session, window) && previous.stream().noneMatch(
 +                        old -> windowKey(old).equals(windowKey(window))
 +                                && permittedWindow(session, old))) {
-+                    added.add(window);
++                    final var source = new AgentDisplayWindowEpoch(mNextWindowEpoch.incrementAndGet());
++                    session.widgets.put(windowKey(window), source);
++                    added.add(new Enrollment(window, source));
 +                }
 +            }
 +            for (AgentWindow window : previous) {
 +                if (permittedWindow(session, window) && windows.stream().noneMatch(
 +                        next -> windowKey(next).equals(windowKey(window))
 +                                && permittedWindow(session, next))) {
-+                    removed.add(window);
-+                    session.widgets.remove(windowKey(window));
++                    final var source = session.widgets.remove(windowKey(window));
++                    if (source != null) removed.add(new Enrollment(window, source));
 +                }
 +            }
 +            session.windows = windows;
@@ -1247,48 +1389,61 @@ index 00000000..b9d0ade1
 +        }
 +    }
 +
-+    private void updateEnrollment(Session session, List<AgentWindow> added,
-+            List<AgentWindow> removed) {
-+        for (AgentWindow window : removed) {
-+            sendWatch(session, window, false);
-+        }
-+        for (AgentWindow window : added) {
-+            sendWatch(session, window, true);
-+        }
++    private void updateEnrollment(Session session, List<Enrollment> added,
++            List<Enrollment> removed) {
++        for (Enrollment entry : removed) sendWatch(session, entry, false);
++        for (Enrollment entry : added) sendWatch(session, entry, true);
 +    }
 +
-+    private void sendWatch(Session session, AgentWindow window, boolean watch) {
++    private void sendWatch(Session session, Enrollment entry, boolean watch) {
++        final AgentWindow window = entry.window;
++        final AgentDisplayWindowEpoch source = entry.source;
 +        synchronized (session) {
-+            if (session.closed) return;
-+            final boolean present = session.windows.stream().anyMatch(candidate ->
-+                    windowKey(candidate).equals(windowKey(window)) && permittedWindow(session, candidate));
-+            if (present != watch) return;
++            if (session.closed || (watch && session.widgets.get(windowKey(window)) != source)) return;
 +            session.watchRequests++;
 +        }
 +        try {
-+            window.client().executeCommand("AGENT_DISPLAY_VIEW_STATE",
-+                    session.logicalId + (watch ? ":watch" : ":unwatch"), null);
-+        } catch (android.os.RemoteException ignored) {
-+            // A removed window independently changes the WMS snapshot.
++            if (!watch) {
++                window.client().executeCommand("AGENT_DISPLAY_VIEW_STATE",
++                        session.logicalId + ":unwatch:" + source.epoch, null);
++                return;
++            }
++            final String reply = query(window, session, "watch", source.epoch, deadline(500));
++            synchronized (session) {
++                if (session.widgets.get(windowKey(window)) != source) return;
++                if (reply.equals("WATCHING:" + source.epoch + ":1")) {
++                    source.acknowledge(source.epoch, 1);
++                    session.notifyAll();
++                } else {
++                    session.lastError = "ENROLLMENT_NOT_ACKNOWLEDGED";
++                }
++            }
++        } catch (Exception e) {
++            synchronized (session) {
++                if (session.widgets.get(windowKey(window)) == source) {
++                    session.lastError = "ENROLLMENT_NOT_ACKNOWLEDGED";
++                }
++            }
 +        }
 +    }
 +
 +    @Override
-+    public void widget(int displayId, IBinder window, String digest, long sourceNs) {
++    public void widget(int displayId, IBinder window, long epoch, long sequence,
++            String digest, long sourceNs) {
 +        final Session session = mTracked.get(displayId);
 +        if (session == null) return;
 +        if (!digest.matches("WIDGET:[a-fA-F0-9]{64}")) digest = "UNKNOWN";
 +        synchronized (session) {
-+            if (session.closed || session.windows.stream().noneMatch(
-+                    candidate -> windowKey(candidate).equals(window)
-+                            && permittedWindow(session, candidate))) {
-+                return;
++            final AgentDisplayWindowEpoch source = session.widgets.get(window);
++            if (session.closed || source == null || session.sourceOverflow) return;
++            switch (source.receive(epoch, sequence, digest)) {
++                case FIRST -> record(session, "WIDGET_BASELINE", sourceNs);
++                case CHANGED -> record(session, "WIDGET", sourceNs);
++                case REPEATED -> session.notifyAll();
++                case GAP -> sourceOverflow(session);
++                case STALE -> { return; }
 +            }
 +            session.widgetCallbacks++;
-+            final String previous = session.widgets.put(window, digest);
-+            if (!digest.equals(previous)) {
-+                record(session, previous == null ? "WIDGET_BASELINE" : "WIDGET", sourceNs);
-+            }
 +        }
 +    }
 +
@@ -1543,8 +1698,8 @@ index 00000000..b9d0ade1
 +        try {
 +            displayChanged(session.logicalId, info(session));
 +            final WindowManagerInternal wm = LocalServices.getService(WindowManagerInternal.class);
-+            windows(session.logicalId, wm.getAgentDisplayWindows(session.logicalId),
-+                    SystemClock.elapsedRealtimeNanos());
++            updateWindows(session, wm.getAgentDisplayWindows(session.logicalId),
++                    SystemClock.elapsedRealtimeNanos(), true);
 +            return session;
 +        } catch (RuntimeException e) {
 +            close(session);
@@ -1644,7 +1799,8 @@ index 00000000..b9d0ade1
 +        return result.put("displayState", Display.stateToString(info.state))
 +                .put("revisionGate", session.gate)
 +                .put("outputMode", session.control == null ? "T1_CAPTURE_ONLY" : "VD_CONTROL")
-+                .put("refreshHz", info.getMode().getRefreshRate());
++                .put("refreshHz", info.getMode().getRefreshRate())
++                .put("renderRefreshHz", info.getRefreshRate());
 +    }
 +
 +    private static JSONObject displayFields(Session session, DisplayInfo info) throws Exception {
@@ -1658,8 +1814,11 @@ index 00000000..b9d0ade1
 +
 +    private static boolean supported(Session session) {
 +        return !session.windows.isEmpty() && !session.sourceOverflow
-+                && session.windows.stream().allMatch(window ->
-+                        session.widgets.getOrDefault(windowKey(window), "").startsWith("WIDGET:"));
++                && session.windows.stream().allMatch(window -> {
++                    final AgentDisplayWindowEpoch source = session.widgets.get(windowKey(window));
++                    final var stamp = source == null ? null : source.stamp();
++                    return stamp != null && stamp.digest().startsWith("WIDGET:");
++                });
 +    }
 +
 +    private Sample sample(Session session, long deadline) throws Exception {
@@ -1668,29 +1827,74 @@ index 00000000..b9d0ade1
 +        final WindowManagerInternal wm = LocalServices.getService(WindowManagerInternal.class);
 +        final List<AgentWindow> windows = wm.getAgentDisplayWindows(session.logicalId);
 +        if (windows.size() > MAX_WINDOWS) throw new IOException("WINDOW_LIMIT");
++        final Map<IBinder, WindowVersion> versions = new HashMap<>();
 +        for (AgentWindow window : windows) {
 +            if (!permittedWindow(session, window)) {
 +                throw new SecurityException("SECURE_OR_CROSS_USER_WINDOW");
 +            }
-+        }
-+        synchronized (session) {
-+            if (session.closed) throw new IOException("DISPLAY_CLOSED");
-+            if (session.sourceOverflow) throw new IOException("SOURCE_OVERFLOW");
-+            if (!config(info).equals(session.config) || !windows.equals(session.windows)) {
++            final IBinder key = windowKey(window);
++            final AgentDisplayWindowEpoch source;
++            synchronized (session) {
++                validateSample(session, info, windows);
++                source = session.widgets.get(key);
++                if (source == null || source.stamp() == null) {
++                    throw new IOException("STRUCTURE_UPDATE_PENDING");
++                }
++            }
++            final String[] reply = query(window, session, "barrier", source.epoch, deadline).split(":");
++            if (reply.length != 5 || !"STRUCTURE".equals(reply[0])
++                    || Long.parseLong(reply[1]) != source.epoch) {
 +                throw new IOException("STRUCTURE_UPDATE_PENDING");
 +            }
-+            return new Sample(new Snapshot(session.config, windows, supported(session), info),
-+                    session.journal.revision());
++            final long sequence = Long.parseLong(reply[2]);
++            final long alignmentDeadline = Math.min(deadline, deadline(180));
++            synchronized (session) {
++                while (true) {
++                    validateSample(session, info, windows);
++                    if (session.widgets.get(key) != source) throw new IOException("STRUCTURE_UPDATE_PENDING");
++                    final var stamp = source.stamp();
++                    if (stamp != null && stamp.sequence() >= sequence) {
++                        if (stamp.sequence() != sequence) throw new IOException("STRUCTURE_UPDATE_PENDING");
++                        versions.put(key, new WindowVersion(stamp, Integer.parseInt(reply[3]),
++                                Integer.parseInt(reply[4])));
++                        break;
++                    }
++                    final long left = alignmentDeadline - SystemClock.uptimeMillis();
++                    if (left <= 0) throw new IOException("STRUCTURE_UPDATE_PENDING");
++                    session.wait(left);
++                }
++            }
++        }
++        synchronized (session) {
++            validateSample(session, info, windows);
++            for (var entry : versions.entrySet()) {
++                final AgentDisplayWindowEpoch source = session.widgets.get(entry.getKey());
++                if (source == null || !entry.getValue().stamp.equals(source.stamp())) {
++                    throw new IOException("STRUCTURE_UPDATE_PENDING");
++                }
++            }
++            return new Sample(new Snapshot(session.config, windows, supported(session), info,
++                    Map.copyOf(versions)), session.journal.revision());
 +        }
 +    }
 +
-+    private static String query(AgentWindow window, Session session, String operation, long deadline)
++    private static void validateSample(Session session, DisplayInfo info, List<AgentWindow> windows)
++            throws IOException {
++        if (session.closed) throw new IOException("DISPLAY_CLOSED");
++        if (session.sourceOverflow) throw new IOException("SOURCE_OVERFLOW");
++        if (!config(info).equals(session.config) || !windows.equals(session.windows)) {
++            throw new IOException("STRUCTURE_UPDATE_PENDING");
++        }
++    }
++
++    private static String query(AgentWindow window, Session session, String operation,
++            long epoch, long deadline)
 +            throws Exception {
 +        final ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
 +        try (var input = new ParcelFileDescriptor.AutoCloseInputStream(pipe[0])) {
 +            try (var output = pipe[1]) {
 +                window.client().executeCommand("AGENT_DISPLAY_VIEW_STATE",
-+                        session.logicalId + ":" + operation, output);
++                        session.logicalId + ":" + operation + ":" + epoch, output);
 +            } catch (android.os.RemoteException e) {
 +                return "WINDOW_GONE";
 +            }
@@ -1702,7 +1906,7 @@ index 00000000..b9d0ade1
 +                return "WINDOW_TIMEOUT";
 +            }
 +            // The producer writes the complete message in one pipe write.
-+            final byte[] result = new byte[128];
++            final byte[] result = new byte[256];
 +            final int count = input.read(result);
 +            return count <= 0 ? "WINDOW_GONE"
 +                    : new String(result, 0, count, StandardCharsets.US_ASCII).trim();
@@ -1729,11 +1933,15 @@ index 00000000..b9d0ade1
 +            }
 +            if (session.suspend) mDms.setAgentDisplaySuspended((AgentDisplayAdapter.Device) session.device, false);
 +            final long renderRequestedNs = SystemClock.elapsedRealtimeNanos();
++            final JSONArray attempts = new JSONArray();
 +            for (int attempt = 1; attempt <= 2; attempt++) {
 +                final long attemptNs = SystemClock.elapsedRealtimeNanos();
 +                final Sample attemptStart = attempt == 1 ? first : sample(session, deadline);
 +                final Snapshot before = attemptStart.snapshot;
 +                final long revision = attemptStart.revision;
++                final JSONObject attemptRecord = new JSONObject().put("attempt", attempt)
++                        .put("startNs", attemptNs).put("revision", revision);
++                attempts.put(attemptRecord);
 +                if (before.info.state != Display.STATE_ON || before.windows.isEmpty()) {
 +                    throw new IOException("NO_ACTIVE_WINDOWS");
 +                }
@@ -1743,14 +1951,22 @@ index 00000000..b9d0ade1
 +                boolean windowCommitEvidence = true;
 +                for (AgentWindow window : before.windows) {
 +                    final long frameRequestNs = SystemClock.elapsedRealtimeNanos();
-+                    final String result = query(window, session, "frame", deadline);
++                    final WindowVersion expected = before.versions.get(windowKey(window));
++                    final String result = query(window, session, "frame", expected.stamp.epoch(), deadline);
 +                    evidence.put(new JSONObject()
 +                            .put("windowKey", Integer.toHexString(System.identityHashCode(windowKey(window))))
 +                            .put("requestNs", frameRequestNs)
 +                            .put("replyNs", SystemClock.elapsedRealtimeNanos())
++                            .put("structureEpoch", expected.stamp.epoch())
++                            .put("structureSequence", expected.stamp.sequence())
++                            .put("structureDigest", expected.stamp.digest())
 +                            .put("result", result));
 +                    final String[] committed = result.split(":");
-+                    if (committed.length == 4 && "BLAST_COMMIT".equals(committed[0])) {
++                    if (committed.length == 7 && "BLAST_COMMIT".equals(committed[0])
++                            && Long.parseLong(committed[1]) == expected.layer
++                            && Long.parseLong(committed[4]) == expected.stamp.epoch()
++                            && Long.parseLong(committed[5]) == expected.stamp.sequence()
++                            && Long.parseLong(committed[6]) == expected.producer) {
 +                        bounds.add(Long.parseLong(committed[1]));
 +                        bounds.add(Long.parseLong(committed[2]));
 +                    } else {
@@ -1765,6 +1981,7 @@ index 00000000..b9d0ade1
 +                try {
 +                    png = capture(session, before.info, minima, deadline);
 +                } catch (IOException e) {
++                    attemptRecord.put("outcome", e.getMessage()).put("endNs", SystemClock.elapsedRealtimeNanos());
 +                    if (attempt == 1 && checkFrames && e.getMessage() != null
 +                            && e.getMessage().startsWith("CAPTURE_FAILED_")) {
 +                        continue;
@@ -1775,10 +1992,17 @@ index 00000000..b9d0ade1
 +                try {
 +                    last = sample(session, deadline);
 +                } catch (IOException e) {
++                    attemptRecord.put("outcome", e.getMessage()).put("endNs", SystemClock.elapsedRealtimeNanos());
 +                    if (attempt == 1 && "STRUCTURE_UPDATE_PENDING".equals(e.getMessage())) continue;
 +                    throw e;
 +                }
 +                final Snapshot after = last.snapshot;
++                if (!before.versions.equals(after.versions)) {
++                    attemptRecord.put("outcome", "STRUCTURE_UPDATE_PENDING")
++                            .put("endNs", SystemClock.elapsedRealtimeNanos());
++                    if (attempt == 1) continue;
++                    throw new IOException("STRUCTURE_UPDATE_PENDING");
++                }
 +                final boolean verified = checkFrames && before.supported && after.supported;
 +                final String observationId = UUID.randomUUID().toString();
 +                final JSONObject metadata = displayFields(session, after.info)
@@ -1791,7 +2015,8 @@ index 00000000..b9d0ade1
 +                        .put("encodingEndNs", png.encodingEndNs)
 +                        .put("validatedNs", SystemClock.elapsedRealtimeNanos())
 +                        .put("interactionRevisionAtSnapshot", revision)
-+                        .put("captureAttempt", attempt).put("captureEvidence", evidence)
++                        .put("captureAttempt", attempt).put("captureAttempts", attempts)
++                        .put("captureEvidence", evidence)
 +                        .put("widgetCoverage", before.supported && after.supported
 +                                ? "NATIVE_VIEW" : "UNKNOWN_OR_PARTIAL")
 +                        .put("pixelEvidenceLevel", checkFrames
@@ -1802,8 +2027,14 @@ index 00000000..b9d0ade1
 +                attachEvent(metadata, event);
 +                synchronized (session) {
 +                    if (session.closed) throw new IOException("DISPLAY_CLOSED");
-+                    if (session.journal.revision() != revision || last.revision != revision) continue;
++                    if (session.journal.revision() != revision || last.revision != revision) {
++                        attemptRecord.put("outcome", "UNSTABLE")
++                                .put("endNs", SystemClock.elapsedRealtimeNanos());
++                        continue;
++                    }
 +                    remaining(deadline);
++                    attemptRecord.put("outcome", verified ? "VERIFIED" : "UNVERIFIED")
++                            .put("endNs", SystemClock.elapsedRealtimeNanos());
 +                    metadata.put("captureSequence", ++session.nextCaptureSequence);
 +                    session.freshness = verified ? "VERIFIED" : "UNVERIFIED";
 +                    session.lastError = verified ? "" : "CAPTURE_FRAME_OR_WIDGET_COVERAGE_REQUIRED";
@@ -2040,12 +2271,12 @@ index 00000000..b9d0ade1
 +    private JSONObject act(Session session, String actionId, String source, InputAction input)
 +            throws Exception {
 +        final long start = SystemClock.elapsedRealtimeNanos();
-+        final Snapshot snapshot = sample(session, deadline(DEFAULT_DEADLINE_MS)).snapshot;
-+        final JSONObject result = displayFields(session, snapshot.info).put("actionId", actionId)
++        final DisplayInfo displayInfo = info(session);
++        final JSONObject result = displayFields(session, displayInfo).put("actionId", actionId)
 +                .put("sourceObservationId", source).put("actionStartNs", start)
 +                .put("actionType", input.type);
-+        if (input.keys == null && (!inBounds(snapshot.info, input.x, input.y)
-+                || !inBounds(snapshot.info, input.endX, input.endY))) {
++        if (input.keys == null && (!inBounds(displayInfo, input.x, input.y)
++                || !inBounds(displayInfo, input.endX, input.endY))) {
 +            throw new IllegalArgumentException("ACTION_OUTSIDE_DISPLAY");
 +        }
 +        synchronized (session) {
@@ -2100,69 +2331,129 @@ index 00000000..b9d0ade1
 +        }
 +        final long dispatchNs = SystemClock.elapsedRealtimeNanos();
 +        result.put("dispatchNs", dispatchNs).put("gateToDispatchNs", dispatchNs - checkedNs);
-+        final boolean finished = input.keys == null ? dispatchTouch(session, input, checkedRevision)
-+                : dispatchText(session, input.keys, checkedRevision);
-+        if (finished) {
-+            synchronized (session) {
-+                session.actions.put(actionId, true);
++        final String acceptedConfig = current.snapshot.config;
++        final InputProgress progress = new InputProgress();
++        try {
++            if (input.keys == null) {
++                dispatchTouch(session, input, checkedRevision, acceptedConfig, progress);
++            } else {
++                dispatchText(session, input.keys, checkedRevision, acceptedConfig, progress);
 +            }
++        } catch (RuntimeException e) {
++            result.put("inputError", e.getClass().getSimpleName());
 +        }
-+        return result.put("dispatchStatus", finished ? "INPUT_FINISHED" : "INPUT_FAILED")
++        synchronized (session) {
++            if (progress.finished) session.actions.put(actionId, true);
++            result.put("inFlightRevisionChanged", checkedRevision != session.journal.revision());
++        }
++        return result.put("dispatchStatus", progress.status())
++                .put("inputEventsAttempted", progress.attempted)
++                .put("inputEventsConfirmed", progress.confirmed)
++                .put("cleanupEventsAttempted", progress.cleanupAttempted)
++                .put("cleanupEventsConfirmed", progress.cleanupConfirmed)
 +                .put("dispatchEndNs", SystemClock.elapsedRealtimeNanos());
 +    }
 +
-+    private static boolean actionStillAllowed(Session session, long revision) {
++    private static final class InputProgress {
++        int attempted;
++        int confirmed;
++        int cleanupAttempted;
++        int cleanupConfirmed;
++        boolean finished;
++
++        String status() {
++            if (finished) return "INPUT_FINISHED";
++            if (attempted == 0) return "REJECTED_BEFORE_DISPATCH";
++            return confirmed == 0 ? "INPUT_OUTCOME_UNKNOWN" : "PARTIAL_INPUT";
++        }
++    }
++
++    private static boolean inputAllowed(Session session, long revision, String acceptedConfig,
++            boolean admission) {
++        if (ActivityManager.getCurrentUser() != session.user) return false;
 +        synchronized (session) {
 +            return !session.closed && !session.sourceOverflow
-+                    && (!session.gate || revision == session.journal.revision());
++                    && acceptedConfig.equals(session.config)
++                    && session.windows.stream().allMatch(window -> permittedWindow(session, window))
++                    && (!admission || !session.gate || revision == session.journal.revision());
 +        }
 +    }
 +
-+    private static boolean dispatchText(Session session, KeyEvent[] keys, long revision) {
++    private static boolean injectKey(Session session, KeyEvent key) {
++        key.setDisplayId(session.logicalId);
++        return InputManagerGlobal.getInstance().injectInputEvent(key,
++                InputManager.INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH);
++    }
++
++    private static void dispatchText(Session session, KeyEvent[] keys, long revision,
++            String acceptedConfig, InputProgress progress) {
 +        final long end = deadline(2500);
-+        for (KeyEvent key : keys) {
-+            if (SystemClock.uptimeMillis() >= end || !actionStillAllowed(session, revision)) {
-+                return false;
-+            }
-+            key.setDisplayId(session.logicalId);
-+            if (!InputManagerGlobal.getInstance().injectInputEvent(key,
-+                    InputManager.INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH)) {
-+                return false;
-+            }
-+        }
-+        return true;
-+    }
-+
-+    private static boolean dispatchTouch(Session session, InputAction input, long revision) {
-+        final int display = session.logicalId;
-+        final long downTime = SystemClock.uptimeMillis();
-+        if (!actionStillAllowed(session, revision)
-+                || !inject(display, downTime, MotionEvent.ACTION_DOWN, input.x, input.y)) {
-+            return false;
-+        }
-+        float x = input.x;
-+        float y = input.y;
-+        boolean ended = false;
++        final Map<Integer, KeyEvent> pressed = new java.util.LinkedHashMap<>();
 +        try {
-+            final int steps = input.durationMs / 33;
-+            for (int step = 1; step <= steps; step++) {
-+                final float progress = (float) step / (steps + 1);
-+                SystemClock.sleep(Math.max(0, downTime + Math.round(input.durationMs * progress)
-+                        - SystemClock.uptimeMillis()));
-+                x = input.x + (input.endX - input.x) * progress;
-+                y = input.y + (input.endY - input.y) * progress;
-+                if (!actionStillAllowed(session, revision)
-+                        || !inject(display, downTime, MotionEvent.ACTION_MOVE, x, y)) {
-+                    return false;
++            for (KeyEvent key : keys) {
++                if (SystemClock.uptimeMillis() >= end
++                        || !inputAllowed(session, revision, acceptedConfig, progress.attempted == 0)) {
++                    return;
++                }
++                if (key.getAction() == KeyEvent.ACTION_DOWN) pressed.put(key.getKeyCode(), key);
++                progress.attempted++;
++                if (!injectKey(session, key)) return;
++                progress.confirmed++;
++                if (key.getAction() == KeyEvent.ACTION_UP) pressed.remove(key.getKeyCode());
++            }
++            progress.finished = pressed.isEmpty();
++        } finally {
++            for (KeyEvent key : pressed.values()) {
++                final KeyEvent up = KeyEvent.changeFlags(KeyEvent.changeAction(key, KeyEvent.ACTION_UP),
++                        key.getFlags() | KeyEvent.FLAG_CANCELED);
++                progress.cleanupAttempted++;
++                try {
++                    if (injectKey(session, up)) progress.cleanupConfirmed++;
++                } catch (RuntimeException ignored) {
++                    // The input channel may already have been removed with the display.
 +                }
 +            }
++        }
++    }
++
++    private static void dispatchTouch(Session session, InputAction input, long revision,
++            String acceptedConfig, InputProgress progress) {
++        final int display = session.logicalId;
++        final long downTime = SystemClock.uptimeMillis();
++        if (!inputAllowed(session, revision, acceptedConfig, true)) return;
++        float x = input.x;
++        float y = input.y;
++        try {
++            progress.attempted++;
++            if (!inject(display, downTime, MotionEvent.ACTION_DOWN, x, y)) return;
++            progress.confirmed++;
++            final int steps = input.durationMs / 33;
++            for (int step = 1; step <= steps; step++) {
++                final float fraction = (float) step / (steps + 1);
++                SystemClock.sleep(Math.max(0, downTime + Math.round(input.durationMs * fraction)
++                        - SystemClock.uptimeMillis()));
++                if (!inputAllowed(session, revision, acceptedConfig, false)) return;
++                x = input.x + (input.endX - input.x) * fraction;
++                y = input.y + (input.endY - input.y) * fraction;
++                progress.attempted++;
++                if (!inject(display, downTime, MotionEvent.ACTION_MOVE, x, y)) return;
++                progress.confirmed++;
++            }
 +            SystemClock.sleep(Math.max(0, downTime + input.durationMs - SystemClock.uptimeMillis()));
-+            ended = actionStillAllowed(session, revision)
-+                    && inject(display, downTime, MotionEvent.ACTION_UP, input.endX, input.endY);
-+            return ended;
++            if (!inputAllowed(session, revision, acceptedConfig, false)) return;
++            progress.attempted++;
++            progress.finished = inject(display, downTime, MotionEvent.ACTION_UP, input.endX, input.endY);
++            if (progress.finished) progress.confirmed++;
 +        } finally {
-+            if (!ended) {
-+                inject(display, downTime, MotionEvent.ACTION_CANCEL, x, y);
++            if (!progress.finished) {
++                progress.cleanupAttempted++;
++                try {
++                    if (inject(display, downTime, MotionEvent.ACTION_CANCEL, x, y)) {
++                        progress.cleanupConfirmed++;
++                    }
++                } catch (RuntimeException ignored) {
++                    // The input channel may already have been removed with the display.
++                }
 +            }
 +        }
 +    }
@@ -2236,6 +2527,62 @@ index 00000000..b9d0ade1
 +                }
 +            }
 +        }
++    }
++}
+diff --git a/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java b/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java
+new file mode 100644
+index 00000000..079a6c64
+--- /dev/null
++++ b/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java
+@@ -0,0 +1,50 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.android.server.display;
++
++/** Per-window enrollment and ordered commit state. Guarded by the session monitor. */
++final class AgentDisplayWindowEpoch {
++    enum Receipt { FIRST, CHANGED, REPEATED, STALE, GAP }
++
++    record Stamp(long epoch, long sequence, String digest) {}
++
++    final long epoch;
++    private long mSequence;
++    private String mDigest;
++    private boolean mAcknowledged;
++
++    AgentDisplayWindowEpoch(long epoch) {
++        this.epoch = epoch;
++    }
++
++    Receipt receive(long epoch, long sequence, String digest) {
++        if (this.epoch != epoch || sequence <= mSequence) return Receipt.STALE;
++        if (sequence != mSequence + 1) return Receipt.GAP;
++        final String previous = mDigest;
++        mSequence = sequence;
++        mDigest = digest;
++        if (previous == null) return Receipt.FIRST;
++        return digest.equals(previous) ? Receipt.REPEATED : Receipt.CHANGED;
++    }
++
++    void acknowledge(long epoch, long firstSequence) {
++        if (this.epoch == epoch && firstSequence == 1) mAcknowledged = true;
++    }
++
++    Stamp stamp() {
++        return mAcknowledged && mSequence > 0 ? new Stamp(epoch, mSequence, mDigest) : null;
 +    }
 +}
 diff --git a/services/core/java/com/android/server/display/DisplayDeviceInfo.java b/services/core/java/com/android/server/display/DisplayDeviceInfo.java
@@ -2433,17 +2780,18 @@ index 2dcdc020..30437c80 100644
              if (!mUpdateInputWindowsImmediately) {
                  mDisplayContent.getPendingTransaction().merge(mInputTransaction);
 diff --git a/services/core/java/com/android/server/wm/Session.java b/services/core/java/com/android/server/wm/Session.java
-index 885a875a..8c6f50cf 100644
+index 885a875a..5f93bf60 100644
 --- a/services/core/java/com/android/server/wm/Session.java
 +++ b/services/core/java/com/android/server/wm/Session.java
-@@ -195,6 +195,13 @@ class Session extends IWindowSession.Stub implements IBinder.DeathRecipient {
+@@ -195,6 +195,14 @@ class Session extends IWindowSession.Stub implements IBinder.DeathRecipient {
          }
      }
  
 +    @Override
-+    public void reportAgentViewStructure(IWindow window, String structure, long sourceNs) {
++    public void reportAgentViewStructure(IWindow window, long epoch, long sequence,
++            String structure, long sourceNs) {
 +        if (android.os.Binder.getCallingUid() == mUid && window != null) {
-+            mService.reportAgentViewStructure(this, window, structure, sourceNs);
++            mService.reportAgentViewStructure(this, window, epoch, sequence, structure, sourceNs);
 +        }
 +    }
 +
@@ -2469,10 +2817,10 @@ index 8931af7c..e1914b74 100644
      /**
       * Interface for accessibility features implemented by AccessibilityController inside
 diff --git a/services/core/java/com/android/server/wm/WindowManagerService.java b/services/core/java/com/android/server/wm/WindowManagerService.java
-index 686a2208..8a5ba74e 100644
+index 686a2208..de1db713 100644
 --- a/services/core/java/com/android/server/wm/WindowManagerService.java
 +++ b/services/core/java/com/android/server/wm/WindowManagerService.java
-@@ -8125,7 +8125,61 @@ public class WindowManagerService extends IWindowManager.Stub
+@@ -8125,7 +8125,63 @@ public class WindowManagerService extends IWindowManager.Stub
          mPolicy.registerShortcutKey(shortcutCode, shortcutKeyReceiver);
      }
  
@@ -2508,7 +2856,8 @@ index 686a2208..8a5ba74e 100644
 +        }
 +    }
 +
-+    void reportAgentViewStructure(Session session, IWindow client, String structure, long sourceNs) {
++    void reportAgentViewStructure(Session session, IWindow client, long epoch, long sequence,
++            String structure, long sourceNs) {
 +        final var events = LocalServices.getService(
 +                com.android.server.display.AgentDisplayEvents.class);
 +        if (events == null || structure == null || structure.length() > 72) {
@@ -2518,7 +2867,8 @@ index 686a2208..8a5ba74e 100644
 +            final WindowState window = windowForClient(session, client);
 +            if (window != null && events.tracks(window.getDisplayId())
 +                    && !window.isSecureLocked() && window.isVisible()) {
-+                events.widget(window.getDisplayId(), client.asBinder(), structure, sourceNs);
++                events.widget(window.getDisplayId(), client.asBinder(), epoch, sequence,
++                        structure, sourceNs);
 +            }
 +        }
 +    }

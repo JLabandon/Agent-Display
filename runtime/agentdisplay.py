@@ -2,6 +2,7 @@
 """Local ADB client for the AgentDisplay V1 research image."""
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -161,8 +163,9 @@ class Client:
     def subscribe(self, handle, seconds, after=0):
         import shlex
         remote = shlex.join(self.arguments("subscribe", handle, seconds, after))
-        with subprocess.Popen(self.adb + ["shell", "-T", remote], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE) as proc:
+        with tempfile.TemporaryFile() as stderr, subprocess.Popen(
+                self.adb + ["shell", "-T", remote], stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=stderr) as proc:
             try:
                 proc.stdin.write(self.auth(handle))
                 proc.stdin.close()
@@ -170,7 +173,9 @@ class Client:
                     self.check_target(frame[0], handle)
                     yield frame
                 if proc.wait(timeout=5):
-                    raise RuntimeError("AgentDisplay subscription ended with an error")
+                    stderr.seek(0)
+                    detail = stderr.read(MAX_META).decode(errors="replace").strip()
+                    raise RuntimeError(f"AgentDisplay subscription ended with an error: {detail}")
             finally:
                 if proc.poll() is None:
                     proc.terminate()
@@ -183,18 +188,27 @@ class Client:
     async def watch(self, handle, seconds, after):
         import shlex
         remote = shlex.join(self.arguments("subscribe", handle, seconds, after))
-        proc = await asyncio.create_subprocess_exec(
-            *self.adb, "shell", "-T", remote, stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE)
+        with tempfile.TemporaryFile() as stderr:
+            proc = await asyncio.create_subprocess_exec(
+                *self.adb, "shell", "-T", remote, stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE, stderr=stderr)
+            async with self._subscription_process(proc):
+                proc.stdin.write(self.auth(handle))
+                await proc.stdin.drain()
+                proc.stdin.close()
+                while (frame := await read_async_frame(proc.stdout)) is not None:
+                    self.check_target(frame[0], handle)
+                    yield frame
+                if await asyncio.wait_for(proc.wait(), 5):
+                    stderr.seek(0)
+                    detail = stderr.read(MAX_META).decode(errors="replace").strip()
+                    raise RuntimeError(f"AgentDisplay subscription ended with an error: {detail}")
+
+    @staticmethod
+    @contextlib.asynccontextmanager
+    async def _subscription_process(proc):
         try:
-            proc.stdin.write(self.auth(handle))
-            await proc.stdin.drain()
-            proc.stdin.close()
-            while (frame := await read_async_frame(proc.stdout)) is not None:
-                self.check_target(frame[0], handle)
-                yield frame
-            if await asyncio.wait_for(proc.wait(), 5):
-                raise RuntimeError("AgentDisplay subscription ended with an error")
+            yield
         finally:
             if proc.returncode is None:
                 try:

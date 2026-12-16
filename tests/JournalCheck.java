@@ -2,6 +2,8 @@ package com.android.server.display;
 
 import java.util.List;
 
+import static com.android.server.display.AgentDisplayWindowEpoch.Receipt.*;
+
 public final class JournalCheck {
     private static void require(boolean passed) {
         if (!passed) throw new AssertionError("unexpected journal state");
@@ -33,5 +35,30 @@ public final class JournalCheck {
         }
         require(journal.after(4).isEmpty());
         System.out.println("Journal replay, reconnect, overflow and invalid cursor checks passed");
+
+        var source = new AgentDisplayWindowEpoch(7);
+        require(source.stamp() == null);
+        require(source.receive(7, 1, "A") == FIRST);
+        require(source.stamp() == null);
+        source.acknowledge(6, 1);
+        require(source.stamp() == null);
+        source.acknowledge(7, 1);
+        var captureStart = source.stamp();
+        require(source.receive(7, 3, "A") == GAP);
+        require(source.stamp().equals(captureStart));
+        require(source.receive(7, 2, "B") == CHANGED);
+        require(source.receive(7, 3, "A") == CHANGED);
+        require(!source.stamp().equals(captureStart));
+        require(source.stamp().digest().equals(captureStart.digest()));
+        require(source.receive(7, 2, "B") == STALE);
+        require(source.receive(7, 3, "A") == STALE);
+        require(source.receive(7, 4, "A") == REPEATED);
+        var restarted = new AgentDisplayWindowEpoch(8);
+        require(restarted.receive(7, 5, "old window") == STALE);
+        restarted.acknowledge(8, 1);
+        require(restarted.stamp() == null);
+        require(restarted.receive(8, 1, "new window") == FIRST);
+        require(restarted.stamp().epoch() == 8);
+        System.out.println("Epoch, readiness, ordered A→B→A, in-flight capture, and restart checks passed");
     }
 }

@@ -166,3 +166,119 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         current.set_result((3, 3))
         await self.job
         self.assertEqual(self.device.received, [(3, 3, "replacement")])
+
+    async def test_last_failed_push_terminates_without_input(self):
+        await self.start(cancel=True)
+        _, _, old = await self.next_plan()
+        await self.device.waiting.put((dict(eventRevision=2, freshnessStatus="FAILED",
+                                            error="CAPTURE_FAILED"), b""))
+        with self.assertRaisesRegex(RuntimeError, "No replacement observation after FAILED"):
+            await self.job
+        self.assertTrue(old.cancelled())
+        self.assertEqual(self.device.received, [])
+        self.assertEqual(self.runtime.plans, {})
+
+    async def test_gate_reject_without_successor_has_a_terminal_state(self):
+        await self.start()
+        self.device.responses = ["REJECTED_BEFORE_DISPATCH"]
+        _, _, old = await self.next_plan()
+        old.set_result((1, 1))
+        with self.assertRaisesRegex(RuntimeError, "No replacement observation after REJECTED"):
+            await self.job
+        self.assertEqual(self.device.received, [(1, 1, "old")])
+        await self.expect("terminal_no_replacement")
+
+    async def test_reconnect_stops_on_journal_overflow(self):
+        await self.start(cancel=True)
+        await self.next_plan()
+        await self.device.waiting.put(None)
+        await self.expect("stream_lost")
+
+        async def overflowing_watch(seconds, after):
+            self.device.requested_after.append(after)
+            if False:
+                yield None
+            raise RuntimeError("EVENT_HISTORY_OVERFLOW")
+
+        self.device.watch = overflowing_watch
+        with self.assertRaisesRegex(RuntimeError, "EVENT_HISTORY_OVERFLOW"):
+            await self.job
+        self.assertEqual(self.device.requested_after, [1, 1])
+        self.assertEqual(self.device.received, [])
+
+    async def test_cancelling_loop_settles_in_flight_input(self):
+        from threading import Event
+
+        await self.start()
+        entered, finish = Event(), Event()
+        original = self.device.act
+
+        def controlled_act(*args):
+            entered.set()
+            if not finish.wait(2):
+                raise RuntimeError("test input did not settle")
+            return original(*args)
+
+        self.device.act = controlled_act
+        _, _, old = await self.next_plan()
+        old.set_result((1, 1))
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+            self.job.cancel()
+            await self.expect("input_settlement_started")
+            self.assertFalse(self.job.done())
+        finally:
+            finish.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await self.job
+        self.assertEqual((await self.expect("input_settled_after_stop"))["action"]["dispatchStatus"],
+                         "INPUT_FINISHED")
+        self.assertEqual(self.device.received, [(1, 1, "old")])
+        self.assertEqual(self.runtime.plans, {})
+
+    async def test_in_flight_action_cannot_overwrite_newer_push(self):
+        from threading import Event
+
+        await self.start()
+        entered, finish = Event(), Event()
+        original = self.device.act
+
+        def controlled_act(*args):
+            entered.set()
+            if not finish.wait(2):
+                raise RuntimeError("test input did not settle")
+            return original(*args)
+
+        self.device.act = controlled_act
+        _, _, old = await self.next_plan()
+        old.set_result((1, 1))
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+            await self.device.waiting.put(pushed(5, 6, "newer", event_revision=2))
+            await self.expect("push_received")
+            new = await self.expect("snapshot_accepted")
+            self.assertEqual(new["observationId"], "newer")
+        finally:
+            finish.set()
+        with self.assertRaisesRegex(RuntimeError, "superseded by a newer snapshot"):
+            await self.job
+        self.assertEqual(self.device.received, [(1, 1, "old")])
+        self.assertEqual(self.runtime.current[0]["observationId"], "newer")
+
+    async def test_duplicate_event_and_serial_replacements_release_futures(self):
+        await self.start(cancel=True)
+        _, _, previous = await self.next_plan()
+        for revision in range(2, 30):
+            message = pushed(revision, revision, f"observation-{revision}")
+            await self.device.waiting.put(message)
+            _, _, current = await self.next_plan()
+            self.assertTrue(previous.cancelled())
+            await self.device.waiting.put(message)
+            await self.expect("duplicate_event")
+            self.assertLessEqual(len(self.runtime.plans), 1)
+            previous = current
+        previous.set_result((2, 2))
+        self.device.pull_after = lambda after: frame(29, 30, "after", afterActionId=after)
+        await self.job
+        self.assertEqual(self.device.received, [(2, 2, "observation-29")])
+        self.assertEqual(self.runtime.plans, {})

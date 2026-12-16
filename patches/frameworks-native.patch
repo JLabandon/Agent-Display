@@ -28,17 +28,27 @@ index e00a2df..b984fa4 100644
  }
  
 diff --git a/services/surfaceflinger/CompositionEngine/src/RenderSurface.cpp b/services/surfaceflinger/CompositionEngine/src/RenderSurface.cpp
-index d6028bf..c46aa4b 100644
+index d6028bf..0f7e688 100644
 --- a/services/surfaceflinger/CompositionEngine/src/RenderSurface.cpp
 +++ b/services/surfaceflinger/CompositionEngine/src/RenderSurface.cpp
-@@ -223,6 +223,11 @@ void RenderSurface::queueBuffer(base::unique_fd readyFence, float hdrSdrRatio) {
+@@ -16,6 +16,8 @@
+ 
+ #define ATRACE_TAG ATRACE_TAG_GRAPHICS
+ 
++#include <inttypes.h>
++
+ #include <android-base/stringprintf.h>
+ #include <android/native_window.h>
+ #include <common/trace.h>
+@@ -223,6 +225,12 @@ void RenderSurface::queueBuffer(base::unique_fd readyFence, float hdrSdrRatio) {
              status_t result = mNativeWindow->queueBuffer(mNativeWindow.get(),
                                                           mTexture->getBuffer()->getNativeBuffer(),
                                                           dup(readyFence));
 +            if (result == NO_ERROR && mDisplay.isVirtual()
 +                && (mDisplay.getName() == "AgentDisplay"
 +                    || mDisplay.getName() == "AgentDisplay VD control")) {
-+                SFTRACE_FORMAT_INSTANT("AgentDisplay#regularQueue %s", mDisplay.getName().c_str());
++                SFTRACE_FORMAT_INSTANT("AgentDisplay#regularQueue d=%u n=%" PRIu64,
++                                       state.layerFilter.layerStack.id, mDisplay.getId().value);
 +            }
              if (result != NO_ERROR) {
                  ALOGE("Error when queueing buffer for display [%s]: %d", mDisplay.getName().c_str(),
@@ -65,7 +75,7 @@ index d25bb6a..ca191b0 100644
      DisplayId getId() const;
  
 diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
-index c448169..0548325 100644
+index c448169..504b553 100644
 --- a/services/surfaceflinger/SurfaceFlinger.cpp
 +++ b/services/surfaceflinger/SurfaceFlinger.cpp
 @@ -3067,6 +3067,11 @@ SurfaceFlinger::RefreshArgsPartition SurfaceFlinger::addOutputsToRefreshArgs(
@@ -73,8 +83,8 @@ index c448169..0548325 100644
              continue;
          }
 +        if (display->isAgentCaptureOnly()) {
-+            SFTRACE_FORMAT_INSTANT("AgentDisplay#skipRegularOutput id=%" PRIu64,
-+                                   display->getId().value);
++            SFTRACE_FORMAT_INSTANT("AgentDisplay#skipRegularOutput d=%u n=%" PRIu64,
++                                   display->getLayerStack().id, display->getId().value);
 +            continue;
 +        }
  
@@ -112,7 +122,7 @@ index c448169..0548325 100644
      captureScreenCommon(screenshotArgs, static_cast<ui::PixelFormat>(captureArgs.pixelFormat),
                          captureListener);
  }
-@@ -8030,6 +8044,32 @@ SurfaceFlinger::setScreenshotSnapshotsAndDisplayState(ScreenshotArgs& args,
+@@ -8030,6 +8044,33 @@ SurfaceFlinger::setScreenshotSnapshotsAndDisplayState(ScreenshotArgs& args,
                      return base::unexpected<status_t>(layersResult.error());
                  }
                  args.layers = std::move(layersResult.value());
@@ -138,14 +148,15 @@ index c448169..0548325 100644
 +                        return base::unexpected<status_t>(WOULD_BLOCK);
 +                    }
 +                    const auto& captured = *match->second->mSnapshot;
-+                    SFTRACE_FORMAT_INSTANT("AgentDisplay#captureBound layer=%" PRId64
++                    SFTRACE_FORMAT_INSTANT("AgentDisplay#captureBound d=%u layer=%" PRId64
 +                                           " minimum=%" PRId64 " captured=%" PRIu64,
++                                           captured.outputFilter.layerStack.id,
 +                                           layerId, minFrame, captured.frameNumber);
 +                }
                  args.hasProtectedLayer = layersHasProtectedLayer(args.layers);
                  const bool hasProtectedOrDisallowedSecureLayers = args.hasProtectedLayer ||
                          (!args.isSecure && layersHasSecureLayer(args.layers));
-@@ -8367,6 +8407,7 @@ status_t SurfaceFlinger::setScreenshotDisplayState(ScreenshotArgs& args) {
+@@ -8367,6 +8408,7 @@ status_t SurfaceFlinger::setScreenshotDisplayState(ScreenshotArgs& args) {
          args.debugName.append(", ").append(display->getDisplayName());
          args.debugName.append(" (").append(to_string(display->getId())).append(")");
          args.displayIdVariant = display->getDisplayIdVariant();

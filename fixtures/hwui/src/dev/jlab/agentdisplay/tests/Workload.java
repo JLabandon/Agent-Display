@@ -20,6 +20,7 @@ import android.view.View;
 import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.util.Log;
 import android.widget.FrameLayout;
 
@@ -44,7 +45,8 @@ public class Workload extends Activity {
     private int slot;
     private int state;
     private int popupCount;
-    private float touchX;
+    private View wrongTarget;
+    private String fixtureRun;
 
     private final class Oracle extends View {
         private final Paint paint = new Paint();
@@ -66,7 +68,7 @@ public class Workload extends Activity {
 
     protected final void event(String name, int value) {
         Log.i("AgentDisplayFixture", android.os.SystemClock.elapsedRealtimeNanos() + " "
-                + getDisplay().getDisplayId() + " " + slot + " " + name + " " + value + " " + state);
+                + getDisplay().getDisplayId() + " " + slot + " " + name + " " + value + " " + state + " " + fixtureRun);
     }
 
     private void advance(String name, int value) {
@@ -108,6 +110,8 @@ public class Workload extends Activity {
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         slot = getIntent().getIntExtra("slot", 0);
+        fixtureRun = getIntent().getStringExtra("fixture_run");
+        if (fixtureRun == null) fixtureRun = "standalone";
         state = (slot & 31) << 11;
         scene = getIntent().getStringExtra("scene");
         if (scene == null) scene = "W1";
@@ -125,13 +129,24 @@ public class Workload extends Activity {
             advance("tap_ack", ack);
         });
         if (!"W0".equals(scene)) {
+            wrongTarget = new View(this);
+            wrongTarget.setVisibility(View.GONE);
+            wrongTarget.setBackgroundColor(Color.RED);
+            wrongTarget.setOnClickListener(view -> advance("wrong_target_ack", 1));
+            root.addView(wrongTarget, new FrameLayout.LayoutParams(340, 170, Gravity.CENTER));
             root.addView(button, new FrameLayout.LayoutParams(340, 170, Gravity.CENTER));
         }
         oracle = new Oracle();
         FrameLayout.LayoutParams oracleLayout = new FrameLayout.LayoutParams(172, 16);
         oracleLayout.setMargins(12, 16, 0, 0);
         root.addView(oracle, oracleLayout);
-        if (getIntent().getBooleanExtra("input", false)) addInputFixture();
+        if (getIntent().getBooleanExtra("input", false)) {
+            addInputFixture();
+            root.setOnApplyWindowInsetsListener((view, insets) -> {
+                event("ime_insets", insets.getInsets(android.view.WindowInsets.Type.ime()).bottom);
+                return view.onApplyWindowInsets(insets);
+            });
+        }
         if ("Surface".equals(scene)) addExternalSurface();
         root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             Main.record("workloadLayout", r - l);
@@ -166,6 +181,16 @@ public class Workload extends Activity {
         switch (kind) {
             case "move":
                 button.setTranslationY(changed ? 180 : 0);
+                break;
+            case "swap":
+                button.setTranslationY(changed ? 180 : 0);
+                wrongTarget.setVisibility(changed ? View.VISIBLE : View.GONE);
+                break;
+            case "bounce":
+                button.setTranslationY(180);
+                event("same_turn_intermediate", 1);
+                button.setTranslationY(0);
+                changed = false;
                 break;
             case "disable":
                 button.setEnabled(!changed);
@@ -207,22 +232,45 @@ public class Workload extends Activity {
     }
 
     private void addInputFixture() {
-        View pad = new View(this);
-        pad.setBackgroundColor(Color.CYAN);
-        FrameLayout.LayoutParams padLayout = new FrameLayout.LayoutParams(320, 120, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        padLayout.bottomMargin = 190;
-        root.addView(pad, padLayout);
-        pad.setOnTouchListener((view, motion) -> {
-            if (motion.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                touchX = motion.getX();
-            } else if (motion.getActionMasked() == MotionEvent.ACTION_UP
-                    && Math.abs(motion.getX() - touchX) > 60) {
-                advance("swipe_ack", 1);
-            } else if (motion.getActionMasked() == MotionEvent.ACTION_CANCEL) {
-                event("swipe_cancel", 1);
+        ScrollView scrolling = new ScrollView(this) {
+            private int origin;
+
+            @Override public boolean onTouchEvent(MotionEvent motion) {
+                int action = motion.getActionMasked();
+                boolean consumed = super.onTouchEvent(motion);
+                if (action == MotionEvent.ACTION_DOWN) {
+                    origin = getScrollY();
+                } else if (action == MotionEvent.ACTION_UP && getScrollY() != origin) {
+                    advance("swipe_ack", getScrollY());
+                } else if (action == MotionEvent.ACTION_CANCEL) {
+                    event("swipe_cancel", getScrollY());
+                }
+                return consumed;
             }
-            return true;
-        });
+
+            @Override public void fling(int velocityY) {
+                // End the fixture gesture at UP so its ACK has a deterministic offset.
+            }
+
+            @Override protected void onScrollChanged(int x, int y, int oldX, int oldY) {
+                super.onScrollChanged(x, y, oldX, oldY);
+                if (y != oldY) event("scroll_offset", y);
+            }
+        };
+        LinearLayout contents = new LinearLayout(this);
+        contents.setOrientation(LinearLayout.VERTICAL);
+        for (int i = 0; i < 12; i++) {
+            final int row = i;
+            View item = new View(this);
+            item.setBackgroundColor(i % 2 == 0 ? Color.CYAN : Color.BLUE);
+            item.setOnClickListener(view -> advance("scroll_row_ack", row));
+            contents.addView(item, new LinearLayout.LayoutParams(-1, 70));
+        }
+        scrolling.addView(contents);
+        FrameLayout.LayoutParams scrollLayout = new FrameLayout.LayoutParams(
+                320, 180, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        scrollLayout.bottomMargin = 130;
+        root.addView(scrolling, scrollLayout);
         editor = new EditText(this);
         editor.setSingleLine(true);
         editor.setHint("Fixture editor");
@@ -244,19 +292,26 @@ public class Workload extends Activity {
         FrameLayout.LayoutParams layout = new FrameLayout.LayoutParams(200, 100, Gravity.BOTTOM);
         root.addView(surface, layout);
         surface.getHolder().addCallback(new SurfaceHolder.Callback() {
-            @Override public void surfaceCreated(SurfaceHolder holder) {
-                Canvas canvas = holder.lockCanvas();
-                if (canvas != null) {
-                    try {
-                        canvas.drawColor(Color.RED);
-                    } finally {
-                        holder.unlockCanvasAndPost(canvas);
+            private int frames;
+            private final Runnable produce = new Runnable() {
+                @Override public void run() {
+                    if (!surface.getHolder().getSurface().isValid()) return;
+                    Canvas canvas = surface.getHolder().lockCanvas();
+                    if (canvas != null) {
+                        try {
+                            canvas.drawColor(frames % 2 == 0 ? Color.RED : Color.YELLOW);
+                        } finally {
+                            surface.getHolder().unlockCanvasAndPost(canvas);
+                        }
+                        event("external_frame", ++frames);
                     }
-                    event("external_frame", 1);
+                    handler.postDelayed(this, 100);
                 }
-            }
+            };
+
+            @Override public void surfaceCreated(SurfaceHolder holder) { handler.post(produce); }
             @Override public void surfaceChanged(SurfaceHolder holder, int format, int w, int h) {}
-            @Override public void surfaceDestroyed(SurfaceHolder holder) {}
+            @Override public void surfaceDestroyed(SurfaceHolder holder) { handler.removeCallbacks(produce); }
         });
     }
 

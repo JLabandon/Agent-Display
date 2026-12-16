@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import subprocess
 import time
+from uuid import uuid4
 
 from agentdisplay import Client, print_json, save_frame
 from event_loop import Runtime
@@ -55,17 +56,18 @@ class DeviceTransport:
         return self.client.pull(self.handle, after=action_id)
 
 
-def fixture_events(client, display):
+def fixture_events(client, display, run_id=None):
     root = client.run("shell", "logcat", "-d", "-s", "-v", "brief",
                       "AgentDisplayFixture:I").decode(errors="replace")
-    pattern = r": (\d+) (\d+) (\d+) ([a-z_]+) (\d+) (\d+)$"
+    pattern = r": (\d+) (\d+) (\d+) ([a-z_]+) (\d+) (\d+)(?: ([a-zA-Z0-9_-]+))?$"
     return [dict(guestNs=int(t), display=int(d), slot=int(s), kind=k, value=int(v), state=int(n))
-            for t, d, s, k, v, n in re.findall(pattern, root, re.MULTILINE)
-            if int(d) == display]
+            for t, d, s, k, v, n, run in re.findall(pattern, root, re.MULTILINE)
+            if int(d) == display and (run_id is None or run == run_id)]
 
 
 def run(client, handle, mode, out, think_seconds, *, allow_unverified=False, late_planner=False):
-    extras = ("--es", "scene", "W1")
+    run_id = uuid4().hex
+    extras = ("--es", "scene", "W1", "--es", "fixture_run", run_id)
     if mode == "push":
         extras += ("--es", "change", "move", "--ei", "change_ms", "3500")
     initial = launch_ready(client, handle, extras, allow_unverified=allow_unverified)
@@ -82,7 +84,7 @@ def run(client, handle, mode, out, think_seconds, *, allow_unverified=False, lat
                                               timeout=max(20, 4 * think_seconds)))
     print_json(save_frame(updated, out))
     code = state_code(decode(updated[1]))
-    events = fixture_events(client, handle["displayId"])
+    events = fixture_events(client, handle["displayId"], run_id)
     taps = [event for event in events if event["kind"] == "tap_ack"
             and action["dispatchNs"] <= event["guestNs"] <= updated[0]["captureStartNs"]]
     print_json({"oracle": {"imageState": code, "tapEvents": taps}})

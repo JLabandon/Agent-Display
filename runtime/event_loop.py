@@ -16,13 +16,18 @@ class Plan:
 
 class Runtime:
     def __init__(self, transport, planner, record, *, allow_unverified=False,
-                 cancel_planner=True, stream_seconds=35):
+                 cancel_planner=True, stream_seconds=35, replacement_grace=.25, settlement_timeout=20):
         self.transport = transport
         self.planner = planner
         self.record = record
         self.allow_unverified = allow_unverified
         self.cancel_planner = cancel_planner
         self.stream_seconds = stream_seconds
+        self.replacement_grace = replacement_grace
+        self.settlement_timeout = settlement_timeout
+        self.planned_epoch = -1
+        self.pending_input = None
+        self.replacement_timer = None
         self.inbox = asyncio.Queue(maxsize=64)
         self.tasks = set()
         self.plans = {}
@@ -89,8 +94,23 @@ class Runtime:
         if (not self.ready or self.cursor < self.ready_head or self.inflight
                 or self.awaiting_final or self.current is None):
             return
-        if self.epoch not in self.plans:
-            self.plans[self.epoch] = self.spawn(self.invoke_planner(self.epoch, self.current))
+        if self.planned_epoch != self.epoch:
+            epoch = self.epoch
+            self.planned_epoch = epoch
+            task = self.spawn(self.invoke_planner(epoch, self.current))
+            self.plans[epoch] = task
+            task.add_done_callback(lambda _: self.plans.pop(epoch, None))
+
+    def await_replacement(self, reason):
+        if self.replacement_timer is not None:
+            self.replacement_timer.cancel()
+        epoch = self.epoch
+
+        async def after_grace():
+            await asyncio.sleep(self.replacement_grace)
+            await self.enqueue("replacement_missing", (epoch, reason))
+
+        self.replacement_timer = self.spawn(after_grace())
 
     async def invoke_planner(self, epoch, frame):
         observation = frame[0]["observationId"]
@@ -123,11 +143,18 @@ class Runtime:
 
     async def invoke_action(self, plan):
         try:
-            outcome = await asyncio.to_thread(
-                self.transport.act, plan.x, plan.y, plan.observation_id)
+            self.pending_input = asyncio.create_task(asyncio.to_thread(
+                self.transport.act, plan.x, plan.y, plan.observation_id))
+            outcome = await asyncio.shield(self.pending_input)
             await self.enqueue("action", (plan, outcome))
         except Exception as error:
-            await self.enqueue("fault", error)
+            # Only explicit pre-dispatch structure failures are eligible for replacement.
+            reason = str(error).rsplit(":", 1)[-1].strip()
+            if reason in {"STRUCTURE_UPDATE_PENDING", "ACTION_CONFIG_CHANGED"}:
+                await self.enqueue("action", (plan, {"dispatchStatus": reason}))
+            else:
+                self.log("input_transport_error", epoch=plan.epoch, outcome="UNKNOWN")
+                await self.enqueue("fault", error)
 
     async def finish_observation(self, action):
         try:
@@ -160,6 +187,7 @@ class Runtime:
             self.minimum_revision = revision
             self.replace()
             self.log("awaiting_replacement", eventRevision=revision)
+            self.await_replacement(metadata["freshnessStatus"])
         self.maybe_plan()
 
     async def refresh_after_reconnect(self):
@@ -199,14 +227,17 @@ class Runtime:
                 elif kind == "action":
                     plan, outcome = value
                     self.inflight = False
+                    self.pending_input = None
                     self.log("action_result", epoch=plan.epoch, action=outcome)
                     if outcome["dispatchStatus"] == "INPUT_FINISHED":
                         self.awaiting_final = True
                         self.spawn(self.finish_observation(outcome))
                     elif (subscribe and outcome["dispatchStatus"]
-                          in {"STALE_OBSERVATION", "ACTION_CONFIG_CHANGED"}):
+                          in {"STALE_OBSERVATION", "ACTION_CONFIG_CHANGED",
+                              "STRUCTURE_UPDATE_PENDING", "REJECTED_BEFORE_DISPATCH"}):
                         if plan.epoch == self.epoch:
                             self.replace()
+                            self.await_replacement(outcome["dispatchStatus"])
                         self.maybe_plan()
                     else:
                         raise RuntimeError("Input failed: " + outcome["dispatchStatus"])
@@ -216,9 +247,17 @@ class Runtime:
                         raise RuntimeError("Post-action observation lacks required evidence")
                     if frame[0].get("afterActionId") != action["actionId"]:
                         raise RuntimeError("Post-action observation is not bound to the action")
+                    if not self.accept(frame):
+                        raise RuntimeError("Post-action observation superseded by a newer snapshot")
                     return action, frame
                 elif kind == "recovered":
-                    self.accept(value)
+                    if not self.accept(value) and self.current is None:
+                        raise RuntimeError("Recovery observation lacks current evidence")
+                elif kind == "replacement_missing":
+                    epoch, reason = value
+                    if epoch == self.epoch and self.current is None and not self.awaiting_final:
+                        self.log("terminal_no_replacement", epoch=epoch, reason=reason)
+                        raise RuntimeError(f"No replacement observation after {reason}")
                 elif kind == "planner_error":
                     epoch, error = value
                     if epoch == self.epoch:
@@ -238,3 +277,11 @@ class Runtime:
             for job in jobs:
                 job.cancel()
             await asyncio.gather(*jobs, return_exceptions=True)
+            if self.pending_input is not None:
+                self.log("input_settlement_started")
+                try:
+                    outcome = await asyncio.wait_for(
+                        asyncio.shield(self.pending_input), self.settlement_timeout)
+                    self.log("input_settled_after_stop", action=outcome)
+                except Exception as error:
+                    self.log("input_outcome_unknown_after_stop", reason=type(error).__name__)

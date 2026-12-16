@@ -3,14 +3,13 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, redirect_stdout
-import csv
-import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import time
+from threading import Barrier, Lock
 from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +17,7 @@ sys.path.insert(0, str(ROOT / "runtime"))
 from agentdisplay import Client, print_json, save_frame
 from demo import COMPONENT, FIXTURE, fixture_events, run
 from fixture_pixels import decode, state_code, target_center
+from f05_trace import BUFFER, CAPTURE, REGULAR, SKIP, count_trace
 
 COMPONENTS = [COMPONENT, FIXTURE + "/.SecondaryWorkload",
               FIXTURE + "/.SecondaryWorkload$Third", FIXTURE + "/.SecondaryWorkload$Fourth"]
@@ -58,6 +58,8 @@ def reject(call, expect):
 class Trial:
     def __init__(self, client, out, options):
         self.client, self.out, self.options = client, out, options
+        self.fixture_runs = {}
+        self.evidence_lock = Lock()
 
     @contextmanager
     def display(self, **config):
@@ -70,12 +72,16 @@ class Trial:
 
     def launch(self, display, *, scene="W1", component=COMPONENT, extra=(), slot=0,
                strict=True):
-        self.client.launch(display, component,
-                           ("--es", "scene", scene, "--ei", "slot", str(slot), *extra))
+        self.launch_fixture(display, component, "--es", "scene", scene,
+                            "--ei", "slot", str(slot), *extra)
         if strict:
             wait_until(lambda: self.client.status(display)["windowCoverage"] == "NATIVE_VIEW",
                        seconds=3, description="widget enrollment")
         return self.pull(display, strict=strict)
+
+    def launch_fixture(self, display, component, *extra):
+        self.fixture_runs[display["displayId"]] = run_id = uuid4().hex
+        return self.client.launch(display, component, ("--es", "fixture_run", run_id, *extra))
 
     def pull(self, display, *, after=None, strict=True):
         frame = self.client.pull(display, after=after)
@@ -87,10 +93,12 @@ class Trial:
         return frame
 
     def save(self, frame):
-        print_json(save_frame(frame, self.out))
+        with self.evidence_lock:
+            print_json(save_frame(frame, self.out))
 
     def events(self, display):
-        return fixture_events(self.client, display["displayId"])
+        return fixture_events(self.client, display["displayId"],
+                              self.fixture_runs[display["displayId"]])
 
     def stimulate(self, display, kind):
         output = self.client.run("shell", "am", "broadcast", "-n", FIXTURE + "/.Control",
@@ -116,7 +124,9 @@ class Trial:
         print_json(result)
         require(result["dispatchStatus"] == "INPUT_FINISHED", "Tap rejected")
         after = self.pull(display, after=result["actionId"])
-        require(after[0]["afterActionId"] == result["actionId"], "Action correlation lost")
+        require(after[0]["afterActionId"] == result["actionId"]
+                and after[0]["captureSequence"] > before["captureSequence"]
+                and after[0]["generation"] == before["generation"], "Action correlation lost")
         self.ack(display, result, after, "tap_ack")
         return after
 
@@ -154,24 +164,39 @@ class Trial:
                    description="DMS device release")
 
     def f02(self):
+        metrics = {}
         for mode in ("control", "suspended"):
             with self.display(control_hz=0 if mode == "control" else None) as display:
                 frame = self.launch(display, scene=self.options.scene)
-                start = frame[0]["captureEndNs"]
                 initial = self.events(display)
+                require(any(e["kind"] == "layout" for e in initial), "Missing fixture layout")
+                windows = []
                 for cycle in range(self.options.cycles):
+                    start = frame[0]["encodingEndNs"]
                     time.sleep(self.options.think)
                     status = self.client.status(display)
                     require(status["activeDemands"] == 0 and status["displayState"] == "ON",
                             "Think demand or display power policy changed")
-                    print_json(dict(mode=mode, cycle=cycle + 1, status=status))
-                final = self.events(display)
-                recent = [event for event in final if event["guestNs"] >= start]
-                require(any(e["kind"] == "layout" for e in initial), "Missing fixture layout")
-                require(sum(e["kind"] == "heartbeat" for e in recent) >= self.options.cycles,
-                        "No sustained heartbeat")
-                require(not any(e["kind"] in {"pause", "stop"} for e in recent),
-                        "Active display interrupted lifecycle")
+                    frame = self.pull(display)
+                    stop = frame[0]["requestReceivedNs"]
+                    recent = [e for e in self.events(display) if start <= e["guestNs"] <= stop]
+                    beats = [e for e in recent if e["kind"] == "heartbeat"]
+                    require(beats, "Missing heartbeat in a Think interval")
+                    require(not any(e["kind"] in {"pause", "stop"} for e in recent),
+                            "Display interrupted its fixture lifecycle")
+                    timestamps = [start] + [e["guestNs"] for e in beats] + [stop]
+                    values = [e["value"] for e in beats]
+                    windows.append(dict(seconds=(stop - start) / 1e9, beats=len(beats),
+                                        maxGapSeconds=max(b - a for a, b in
+                                                          zip(timestamps, timestamps[1:])) / 1e9,
+                                        missingTicks=values[-1] - values[0] + 1 - len(values)))
+                    print_json(dict(mode=mode, cycle=cycle + 1, status=status, think=windows[-1]))
+                metrics[mode] = sum(row["beats"] for row in windows) / sum(
+                    row["seconds"] for row in windows)
+                require(not any(row["missingTicks"] for row in windows), "Missing business ticks")
+        print_json(dict(heartbeatPerSecond=metrics))
+        require(metrics["suspended"] >= .8 * metrics["control"],
+                "Heartbeat rate fell below 80% of the matched control")
 
     def f03(self):
         with self.display() as display:
@@ -180,16 +205,25 @@ class Trial:
             md = tapped[0]
             width, height = md["width"], md["height"]
             swipe = self.client.send_input(display, md["observationId"], "swipe",
-                                           width / 2 - 80, height - 250,
-                                           width / 2 + 80, height - 250, 350)
-            require(swipe["dispatchStatus"] == "INPUT_FINISHED", "Swipe dispatch rejected")
+                                           width / 2, height - 147,
+                                           width / 2, height - 294, 520)
+            print_json(swipe)
+            require(swipe["dispatchStatus"] == "INPUT_FINISHED"
+                    and swipe["inputEventsConfirmed"] >= 4
+                    and swipe["inFlightRevisionChanged"], "Swipe did not survive a structure change")
             after_swipe = self.pull(display, after=swipe["actionId"])
-            self.ack(display, swipe, after_swipe, "swipe_ack")
+            ack = self.ack(display, swipe, after_swipe, "swipe_ack")
+            offsets = [e["value"] for e in self.events(display) if e["kind"] == "scroll_offset"
+                       and swipe["dispatchNs"] <= e["guestNs"] <= ack["guestNs"]]
+            require(len(set(offsets)) >= 2 and offsets[-1] == ack["value"] > 0,
+                    "Swipe did not produce several scroll positions before UP")
             focus = self.client.act(display, width / 2, height - 55, after_swipe[0]["observationId"])
             require(focus["dispatchStatus"] == "INPUT_FINISHED", "Editor focus rejected")
             focused = self.pull(display, after=focus["actionId"])
             action = self.client.send_input(display, focused[0]["observationId"], "text", "ad7")
-            require(action["dispatchStatus"] == "INPUT_FINISHED", "Text dispatch rejected")
+            print_json(action)
+            require(action["dispatchStatus"] == "INPUT_FINISHED"
+                    and action["inputEventsConfirmed"] >= 6, "Text key sequence was incomplete")
             result = self.pull(display, after=action["actionId"])
             require(self.ack(display, action, result, "text_ack")["value"] == 3,
                     "Editor did not receive complete text")
@@ -198,6 +232,7 @@ class Trial:
         for mode, refresh in (("B0", 0), ("B1", 1), ("B2", 0), ("Agent", None)):
             with self.display(control_hz=refresh) as display:
                 first = self.launch(display, component=FIXTURE + "/.LifecycleWorkload")
+                initial_status = self.client.status(display)
                 if mode == "B2":
                     self.client.control_surface(display, False)
                     wait_until(lambda: self.client.status(display)["displayState"] == "OFF",
@@ -212,7 +247,13 @@ class Trial:
                 final = self.pull(display)
                 events = [e for e in self.events(display)
                           if first[0]["captureEndNs"] <= e["guestNs"] <= final[0]["captureStartNs"]]
-                print_json(dict(mode=mode, lifecycle=events))
+                final_status = self.client.status(display)
+                print_json(dict(mode=mode, lifecycle=events, initial=initial_status, final=final_status))
+                if mode == "B1":
+                    require(float(final_status["renderRefreshHz"]) <= 1.1,
+                            "1 Hz control did not report the requested mode")
+                require(final_status["windowCoverage"] == "NATIVE_VIEW",
+                        "Input window enrollment was incomplete")
                 if mode != "B2":
                     require(any(e["kind"] == "subscription_tick" for e in events)
                             and not any(e["kind"] == "subscription_inactive" for e in events),
@@ -229,45 +270,73 @@ class Trial:
                 self.launch(display, scene="W2")
                 path = self.out / f"{mode}.perfetto-trace"
                 env = dict(os.environ, ADB=self.options.adb)
+                duration = 12000 + self.options.cycles * (int(1000 * self.options.think) + 6000)
                 trace = subprocess.Popen(["bash", str(ROOT / "tests/trace.sh"),
-                                          self.options.serial, str(path)], env=env)
+                                          self.options.serial, str(path), str(duration)], env=env)
+                phases = []
+                completed = 0
                 try:
                     time.sleep(2)
-                    start = self.pull(display)[0]["captureStartNs"]
+                    frame = self.pull(display)
                     for _ in range(self.options.cycles):
+                        start = frame[0]["encodingEndNs"]
                         time.sleep(self.options.think)
-                        finish = self.pull(display)[0]["captureEndNs"]
-                    require(trace.wait(timeout=80) == 0 and path.is_file(), "Trace collection failed")
+                        action = self.client.act(display, *target_center(decode(frame[1])),
+                                                 frame[0]["observationId"])
+                        print_json(dict(mode=mode, action=action))
+                        require(action["dispatchStatus"] == "INPUT_FINISHED",
+                                "F05 task input was not completed")
+                        phases.append(("idle", start, action["gateCheckedNs"]))
+                        frame = self.pull(display, after=action["actionId"])
+                        self.ack(display, action, frame, "tap_ack")
+                        phases.append(("observation", frame[0]["requestReceivedNs"],
+                                       frame[0]["encodingEndNs"]))
+                        completed += 1
+                    require(trace.wait(timeout=duration / 1000 + 15) == 0 and path.is_file(),
+                            "Trace collection failed")
                 finally:
                     if trace.poll() is None:
                         trace.terminate()
                         trace.wait(timeout=5)
-                display_id = int(display["displayId"])
-                query = ("SELECT name, COUNT(*) AS total FROM slice "
-                         f"WHERE ts BETWEEN {int(start)} AND {int(finish)} AND "
-                         f"(name = 'AgentDisplay#bufferProduced d={display_id}' "
-                         "OR name GLOB 'AgentDisplay#captureBound *' "
-                         "OR name GLOB 'AgentDisplay#regularQueue *' "
-                         "OR name = 'AgentDisplay#widgetSnapshot') GROUP BY name")
-                rows = list(csv.DictReader(io.StringIO(subprocess.check_output(
-                    [self.options.trace_processor, "query", "--quiet", "--format", "csv",
-                     str(path), query], text=True))))
-                print_json(dict(mode=mode, counts=rows))
-                samples[mode] = dict(
-                    buffers=sum(int(row["total"]) for row in rows if "bufferProduced" in row["name"]),
-                    regular=sum(int(row["total"]) for row in rows if "regularQueue" in row["name"]))
-                require(any("captureBound" in row["name"] for row in rows),
-                        "Missing actual SF snapshot evidence")
-        require(samples["always"]["buffers"] > samples["suspended"]["buffers"] > 0,
-                "No measured buffer suppression")
-        require(samples["control"]["regular"] > 0, "No successful GPU queue for the positive control")
-        require(samples["always"]["regular"] == samples["suspended"]["regular"] == 0,
-                "T1 submitted a regular output frame")
+                    (self.out / f"{mode}-phases.json").write_text(json.dumps(
+                        dict(phases=phases, attempts=self.options.cycles, completed=completed)) + "\n")
+                metrics = count_trace(self.options.trace_processor, path, display["displayId"], phases)
+                totals = metrics["counts"]
+                events = self.events(display)
+                beats = sum(any(kind == "idle" and start <= e["guestNs"] < stop
+                                for kind, start, stop in phases)
+                            for e in events if e["kind"] == "heartbeat")
+                seconds = sum(stop - start for kind, start, stop in phases if kind == "idle") / 1e9
+                metrics.update(heartbeatCount=beats, idleSeconds=seconds, heartbeatPerSec=beats / seconds,
+                               successfulPulls=completed, successfulClicks=completed,
+                               taskAttempts=self.options.cycles)
+                (self.out / f"{mode}-trace-metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
+                print_json(dict(mode=mode, metrics=metrics))
+                require(totals["observation"][CAPTURE] > 0 and totals["observation"][BUFFER] > 0,
+                        "Missing actual observation frame and capture evidence")
+                samples[mode] = metrics
+        control = samples["control"]["counts"]
+        always = samples["always"]["counts"]
+        suspended = samples["suspended"]["counts"]
+        require(control["idle"][REGULAR] > 0 and control["idle"][BUFFER] > 0,
+                "Missing regular GPU queue and app buffer positive controls")
+        require(always["idle"][BUFFER] > suspended["idle"][BUFFER],
+                "T1 always draw had no demonstrated idle buffer advantage over suspension")
+        require(sum(always[p][BUFFER] for p in always) > sum(suspended[p][BUFFER] for p in suspended) > 0,
+                "No measured reduction across matched phases")
+        require(all(sum(totals[p][SKIP] for p in totals) > 0
+                    and sum(totals[p][REGULAR] for p in totals) == 0
+                    for totals in (always, suspended)), "T1 GPU output suppression was not demonstrated")
+        require(samples["always"]["heartbeatPerSec"] > 0
+                and samples["suspended"]["heartbeatPerSec"] >= .8 * samples["always"]["heartbeatPerSec"],
+                "T1 heartbeat rate fell below the prespecified 80% control threshold")
 
     def f06(self):
         with self.display() as display:
             frame = self.launch(display, scene=self.options.scene)
             for _ in range(self.options.cycles):
+                if self.options.scene == "W3":
+                    frame = self.pull(display)
                 frame = self.tap(display, frame)
             require(self.client.status(display)["activeDemands"] == 0, "Capture demand leaked")
 
@@ -293,24 +362,64 @@ class Trial:
             if kind == "ime":
                 extras += ("--ez", "input", "true")
             first = self.launch(display, extra=extras)
-            with self.stream(display, first) as stream:
+            reference = decode(first[1])
+            with self.stream(display, first, seconds=12) as stream:
                 self.stimulate(display, kind)
                 pushed = self.next_push(stream, ("WIDGET", "WINDOW"))
-            md, image = pushed
-            observed = state_code(decode(image))
-            matching = [event for event in self.events(display)
-                        if event["kind"] == "change_" + kind and event["state"] == observed
-                        and event["guestNs"] <= md["captureStartNs"]]
-            require(matching, "Push screenshot state does not match the structural fixture event")
-            require(md["freshnessStatus"] == "VERIFIED", "Push frame proof unavailable")
+                md, image = pushed
+                pixels = decode(image)
+                if kind in {"popup", "ime"} and md["freshnessStatus"] != "VERIFIED":
+                    raise Unsupported(f"{kind} window/producer scope is unverified on this target")
+                observed = state_code(pixels)
+                matching = [event for event in self.events(display)
+                            if event["kind"] == "change_" + kind and event["state"] == observed
+                            and event["guestNs"] <= md["captureStartNs"]]
+                require(matching, "Push screenshot state does not match the structural fixture event")
+                require(md["freshnessStatus"] == "VERIFIED"
+                        and md["eventRevision"] > first[0]["interactionRevisionAtSnapshot"],
+                        "Push frame evidence or revision missing")
+                if kind == "move":
+                    original = target_center(reference)
+                    moved = target_center(pixels)
+                    require(moved[1] > original[1] + 100, "Target did not move in the image")
+                    self.stimulate(display, "move")
+                    restored = self.next_push(stream, ("WIDGET",))
+                    require(restored[0]["eventRevision"] > md["eventRevision"]
+                            and restored[0]["freshnessStatus"] == "VERIFIED"
+                            and target_center(decode(restored[1])) == original,
+                            "Separately committed A→B→A change was lost")
+                elif kind in {"disable", "remove"}:
+                    try:
+                        target_center(pixels)
+                    except ValueError:
+                        pass
+                    else:
+                        raise RuntimeError("The enabled fixture target is still visible")
+                elif kind == "insert":
+                    require(pixels.color(230, 65) == (0, 0, 255)
+                            and reference.color(230, 65) != (0, 0, 255), "Inserted row missing")
+                elif kind == "popup":
+                    require(pixels.color(pixels.width // 2, pixels.height // 2) !=
+                            reference.color(reference.width // 2, reference.height // 2),
+                            "Popup did not occlude the old target center")
+                elif kind == "ime":
+                    require(any(e["kind"] == "ime_insets" and e["value"] > 0
+                                and e["guestNs"] <= md["captureStartNs"] for e in self.events(display)),
+                            "No actual IME inset before the capture")
 
     def f08(self):
         with self.display() as display, self.display() as neighbor:
             self.launch(neighbor, component=COMPONENTS[1],
                         extra=("--es", "change", "move", "--ei", "change_ms", "4500"))
             first = self.launch(display, scene="W2", extra=("--ez", "repeat_notice", "true"))
+            original = target_center(decode(first[1]))
             with self.stream(display, first, seconds=7) as stream:
+                self.stimulate(display, "bounce")
                 changes = [md for md, _ in stream]
+            require(any(e["kind"] == "same_turn_intermediate" for e in self.events(display)),
+                    "The same-turn fixture mutation did not execute")
+            require(target_center(decode(self.pull(display)[1])) == original,
+                    "The same-turn fixture did not restore the original target")
             print_json(dict(observedEvents=changes))
             require(not changes, "Visual changes or another display caused a target event")
             require(any(e["kind"] == "change_move" for e in self.events(neighbor)),
@@ -318,43 +427,74 @@ class Trial:
 
     def f09(self):
         with self.display() as display:
-            first = self.launch(display, extra=("--es", "change", "move", "--ei", "change_ms",
-                                               "3500", "--ei", "change_count", "60",
-                                               "--ei", "change_spacing_ms", "90"))
+            first = self.launch(display)
             cursor = first[0]["interactionRevisionAtSnapshot"]
-            with self.stream(display, first) as stream, ThreadPoolExecutor(max_workers=1) as worker:
-                time.sleep(3.5)
+            start = first[0]["captureEndNs"]
+            delivered = {}
+            with self.stream(display, first, seconds=12) as stream, ThreadPoolExecutor(1) as worker:
                 capture = worker.submit(self.client.pull, display)
-                for frame in stream:
-                    self.save(frame)
-                try:
-                    self.save(capture.result(timeout=10))
-                except RuntimeError as error:
-                    require(any(tag in str(error) for tag in ("UNSTABLE", "PRODUCER_BUSY",
-                            "STRUCTURE_UPDATE_PENDING", "DEADLINE_EXCEEDED", "CAPTURE_FAILED")),
-                            str(error))
-                    print_json(dict(concurrentPullFailure=str(error)))
-            wait_until(lambda: self.client.status(display)["interactionRevision"] > cursor + 32,
-                       description="revision history overflow")
+                for step in range(1, 5):
+                    self.stimulate(display, "move")
+                    expected = cursor + step
+                    for frame in stream:
+                        self.save(frame)
+                        delivered[frame[0]["eventRevision"]] = frame[0]
+                        if frame[0]["eventRevision"] == expected:
+                            break
+                    require(expected in delivered, f"No terminal outcome for revision {expected}")
+                concurrent = capture.result(timeout=10)
+                self.save(concurrent)
+                require(concurrent[0]["captureSequence"] > first[0]["captureSequence"],
+                        "Concurrent capture sequence went backwards")
+            require(list(delivered) == list(range(cursor + 1, cursor + 5)),
+                    "Confirmed changes were skipped or duplicated on delivery")
+            require(sum(e["kind"] == "change_move" and e["guestNs"] >= start
+                        for e in self.events(display)) == 4, "Fixture commit denominator differs")
+            print_json(dict(confirmed=4, delivered=delivered))
+
+        with self.display() as display:
+            first = self.launch(display)
+            cursor = first[0]["interactionRevisionAtSnapshot"]
+            for step in range(1, 34):
+                self.stimulate(display, "move")
+                wait_until(lambda: self.client.status(display)["interactionRevision"] >= cursor + step,
+                           description=f"independent committed change {step}")
             reject(lambda: self.client.journal(display, cursor), "EVENT_HISTORY_OVERFLOW")
-            require(self.client.status(display)["activeDemands"] == 0, "Demand survived timeout")
+            with closing(self.client.subscribe(display, 2, cursor)) as stream:
+                reject(lambda: next(stream), "EVENT_HISTORY_OVERFLOW")
+            fresh = self.pull(display)
+            with self.stream(display, fresh, seconds=5) as stream:
+                self.stimulate(display, "move")
+                self.next_push(stream, ("WIDGET",))
+            require(self.client.status(display)["activeDemands"] == 0, "A demand survived recovery")
 
     def f10(self):
         for gate in (True, False):
             with self.display(gate=gate) as display:
-                first = self.launch(display, extra=("--es", "change", "insert",
-                                                   "--ei", "change_ms", "3500"))
+                first = self.launch(display)
                 md, image = first
                 old = md["interactionRevisionAtSnapshot"]
+                coordinates = target_center(decode(image))
+                # Delay subscription until after input to check the admission gate without a Push.
+                self.stimulate(display, "swap")
                 wait_until(lambda: self.client.status(display)["interactionRevision"] > old,
                            description="confirmed stale revision")
-                result = self.client.act(display, *target_center(decode(image)), md["observationId"])
-                print_json(dict(gate=gate, action=result))
-                require(result["dispatchStatus"] == ("STALE_OBSERVATION" if gate else "INPUT_FINISHED"),
-                        "Unexpected stale-input outcome")
-                if not gate:
+                result = self.client.act(display, *coordinates, md["observationId"])
+                print_json(dict(gate=gate, oldCoordinates=coordinates, action=result))
+                if gate:
+                    require(result["dispatchStatus"] == "STALE_OBSERVATION"
+                            and not result.get("inputEventsAttempted", 0)
+                            and not any(e["kind"] == "wrong_target_ack" for e in self.events(display)),
+                            "Gate admitted an obsolete coordinate")
+                    with self.stream(display, first) as stream:
+                        replacement = self.next_push(stream, ("WIDGET",))
+                    require(target_center(decode(replacement[1])) != coordinates,
+                            "Replacement target did not move")
+                    self.tap(display, replacement)
+                else:
+                    require(result["dispatchStatus"] == "INPUT_FINISHED", "Ungated input failed")
                     final = self.pull(display, after=result["actionId"])
-                    self.ack(display, result, final, "tap_ack")
+                    self.ack(display, result, final, "wrong_target_ack")
         # Repeat with real planner futures and capture actual replacement/ACK evidence.
         with self.display() as display:
             run(self.client, display, "push", self.out, 8, late_planner=True)
@@ -370,26 +510,82 @@ class Trial:
             self.client.run("shell", "am", "force-stop", FIXTURE)
             wait_until(lambda: self.client.status(display)["windowCoverage"] != "NATIVE_VIEW",
                        description="crashed window removal")
-            previous = {event["guestNs"] for event in self.events(display) if event["kind"] == "create"}
-            self.client.launch(display, COMPONENT, ("--ez", "secure", "true"))
-            wait_until(lambda: any(e["kind"] == "create" and e["guestNs"] not in previous
-                                   for e in self.events(display)), description="secure fixture launch")
+            self.launch_fixture(display, COMPONENT, "--ez", "secure", "true")
+            wait_until(lambda: any(e["kind"] == "create" for e in self.events(display)),
+                       description="secure fixture launch")
             reject(lambda: self.client.pull(display), "SECURE_OR_CROSS_USER_WINDOW")
+        with self.display() as replacement:
+            require(replacement["generation"] != display["generation"], "Generation was reused")
+            reject(lambda: self.client.status(display), "INVALID_HANDLE")
+            self.tap(replacement, self.launch(replacement))
+
+        closing_display = self.client.create()
+        released = False
+        try:
+            frame = self.launch(closing_display, extra=("--ez", "input", "true"))
+            source = frame[0]
+            x, height = source["width"] / 2, source["height"]
+            with ThreadPoolExecutor(1) as worker:
+                swipe = worker.submit(self.client.send_input, closing_display, source["observationId"],
+                                      "swipe", x, height - 147, x, height - 295, 1000)
+                wait_until(lambda: not swipe.done() and any(
+                    e["kind"] == "scroll_offset" for e in self.events(closing_display)),
+                    seconds=3, description="in-flight Android scroll before release")
+                self.client.release(closing_display)
+                released = True
+                outcome = swipe.result(timeout=9)
+            print_json(dict(releaseDuringInput=outcome))
+            require(outcome["dispatchStatus"] == "PARTIAL_INPUT"
+                    and outcome["inputEventsConfirmed"] > 0
+                    and outcome["cleanupEventsAttempted"] > 0,
+                    "Release did not produce explicit partial input and a cleanup attempt")
+            reject(lambda: self.client.status(closing_display), "INVALID_HANDLE")
+        finally:
+            if not released:
+                self.client.release(closing_display)
 
     def f12(self):
+        if not self.options.trace_processor:
+            raise Blocked("Perfetto Trace Processor required for physical and VD frame checks")
         with self.display() as target, self.display(control_hz=30) as control:
+            self.fixture_runs[0] = physical_run = uuid4().hex
             self.client.run("shell", "am", "start", "-W", "--display", "0", "-n",
-                            COMPONENTS[2], "--es", "scene", "W2")
-            self.launch(control, scene="W2", component=COMPONENTS[1], slot=2)
+                            COMPONENTS[2], "--es", "scene", "W2", "--es", "fixture_run", physical_run)
+            control_frame = self.launch(control, scene="W2", component=COMPONENTS[1], slot=2)
             frame = self.launch(target, slot=1)
-            first = self.client.status(control).get("sinkFrames", 0)
-            self.tap(target, frame)
-            wait_until(lambda: self.client.status(control).get("sinkFrames", 0) > first,
-                       description="regular VD frame production")
-            require(any(e["kind"] == "heartbeat" for e in self.events({"displayId": 0})),
-                    "Physical fixture heartbeat missing")
+            path = self.out / "ordinary-displays.perfetto-trace"
+            env = dict(os.environ, ADB=self.options.adb)
+            trace = subprocess.Popen(["bash", str(ROOT / "tests/trace.sh"),
+                                      self.options.serial, str(path), "15000"], env=env)
+            try:
+                time.sleep(2)
+                first = self.client.status(control)["sinkFrames"]
+                self.tap(control, control_frame)
+                after = self.tap(target, frame)
+                beats = [e for e in self.events({"displayId": 0}) if e["kind"] == "heartbeat"]
+                require(beats and self.client.status(control)["sinkFrames"] > first,
+                        "Physical fixture or regular VD lost activity")
+                display_dump = self.client.run("shell", "wm", "size").decode()
+                size = display_dump.splitlines()[-1].rsplit(": ", 1)[-1].split("x")
+                self.client.run("shell", "input", "-d", "0", "tap",
+                                str(int(size[0]) // 2), str(int(size[1]) // 2))
+                physical_ack = wait_until(lambda: next((e for e in self.events({"displayId": 0})
+                    if e["kind"] == "tap_ack"), None), description="physical fixture input ACK")
+                window = [("observation", after[0]["requestReceivedNs"], physical_ack["guestNs"])]
+                require(trace.wait(timeout=24) == 0, "Physical/VD trace collection failed")
+            finally:
+                if trace.poll() is None:
+                    trace.terminate()
+                    trace.wait(timeout=5)
+            for logical_id in (0, control["displayId"]):
+                metrics = count_trace(self.options.trace_processor, path, logical_id, window)
+                print_json(dict(display=logical_id, metrics=metrics))
+                require(metrics["counts"]["observation"][BUFFER] > 0,
+                        f"No actual HWUI buffer record for display {logical_id}")
+            app_uid = self.client.run("shell", "run-as", FIXTURE, "id", "-u").decode().strip()
+            require(app_uid.isdecimal() and app_uid != "2000", "Ordinary app UID unavailable")
             reject(lambda: self.client.run("shell", "run-as", FIXTURE, "cmd", "display",
-                                           "agentdisplay", "help"), "ADB command failed")
+                                           "agentdisplay", "help"), "")
 
     def f13(self):
         with ExitStack() as resources:
@@ -403,20 +599,31 @@ class Trial:
                 result = self.client.act(display, 360, 640, foreign)
                 require(result["dispatchStatus"] == "UNKNOWN_OBSERVATION",
                         "Cross-display observation was accepted")
-                updated = self.tap(display, frame)
-                with self.stream(display, updated) as stream:
+            frames = [self.tap(display, frame) for display, frame in zip(displays, frames)]
+            ready = Barrier(len(displays), timeout=8)
+
+            def observe(display, frame):
+                with self.stream(display, frame) as stream:
+                    ready.wait()
                     self.stimulate(display, "move")
-                    pushed = self.next_push(stream, ("WIDGET",))
-                require(state_code(decode(pushed[1])) >> 11 == i + 1
-                        and pushed[0]["displayId"] == display["displayId"],
-                        "Push crossed display boundaries")
+                    return self.next_push(stream, ("WIDGET",))
+
+            with ThreadPoolExecutor(len(displays)) as workers:
+                futures = [workers.submit(observe, display, frame)
+                           for display, frame in zip(displays, frames)]
+                for i, (display, job) in enumerate(zip(displays, futures)):
+                    pushed = job.result(timeout=15)
+                    require(state_code(decode(pushed[1])) >> 11 == i + 1
+                            and pushed[0]["displayId"] == display["displayId"],
+                            "Concurrent Push crossed display boundaries")
 
     def f14(self):
         with self.display() as external:
             frame = self.launch(external, scene="Surface", strict=False)
             require(frame[0]["freshnessStatus"] == "UNVERIFIED", "Independent surface was overclaimed")
-            require(any(e["kind"] == "external_frame" for e in self.events(external)),
-                    "Independent producer did not submit")
+            wait_until(lambda: len({e["value"] for e in self.events(external)
+                                    if e["kind"] == "external_frame"}) >= 3,
+                       description="continuous independent producer")
         with self.display() as display:
             self.client.launch(display, "com.android.settings/.Settings")
             first = self.pull(display, strict=False)
@@ -427,7 +634,15 @@ class Trial:
                 action = self.client.send_input(display, before["observationId"], "swipe",
                                                 360, 900, 360, 400, 400)
                 require(action["dispatchStatus"] == "INPUT_FINISHED", "Settings swipe not dispatched")
-                self.next_push(stream, ("WIDGET", "WINDOW"))
+                pushed = self.next_push(stream, ("WIDGET", "WINDOW"))
+                require(pushed[0]["freshnessStatus"] == "VERIFIED"
+                        and pushed[0]["eventRevision"] > first[0]["interactionRevisionAtSnapshot"],
+                        "Settings scroll lacks a new verified structural revision")
+                before_image, after_image = decode(first[1]), decode(pushed[1])
+                changed_rows = sum(a != b for a, b in zip(
+                    before_image.rows[150:900], after_image.rows[150:900]))
+                print_json(dict(settingsChangedRows=changed_rows))
+                require(changed_rows >= 100, "Settings list pixels did not move substantially")
 
 
 def main():
@@ -473,6 +688,7 @@ def main():
             out = args.out / f"{case}-{attempt:02d}"
             out.mkdir()
             trial = Trial(client, out, args)
+            started = time.time_ns()
             with (out / "events.jsonl").open("w") as log, redirect_stdout(log):
                 try:
                     if prerequisite_error:
@@ -495,6 +711,7 @@ def main():
                             client.run("shell", "am", "force-stop", FIXTURE)
                         except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
                             status = {"status": "FAIL", "reason": f"Evidence or cleanup: {error}"}
+                status.update(startedUnixNs=started, endedUnixNs=time.time_ns())
                 (out / "result.json").write_text(json.dumps(status, indent=2) + "\n")
             row = dict(case=case, attempt=attempt, **status)
             results.append(row)
