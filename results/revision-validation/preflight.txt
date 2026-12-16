@@ -1,0 +1,7 @@
+Darwin arm64
+Filesystem      Size    Used   Avail Capacity iused ifree %iused  Mounted on
+/dev/disk3s5   460Gi   333Gi   101Gi    77%    3.7M  1.1G    0%   /System/Volumes/Data
+45034f0663f960d9ee5fb0a101a4732b71f6e2f4
+fcbde2bcff56ca1d7bec9cabf8bdca5e288bf103
+google/sdk_gphone64_arm64/emu64a:16/BE2A.250530.026.D1/13818094:user/release-keys
+0

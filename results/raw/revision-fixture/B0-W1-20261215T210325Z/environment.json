@@ -1,0 +1,8 @@
+{
+  "fingerprint": "google/sdk_gphone64_arm64/emu64a:16/BE2A.250530.026.D1/13818094:user/release-keys",
+  "apk_sha256": "93877434f1e46e815565542e8a14df14184f30ba7cd213d0ce8a21d1b0a8e212",
+  "variant": "B0",
+  "scene": "W1",
+  "requested_hz": 0,
+  "target_think_s": 1.0
+}

@@ -2,7 +2,7 @@
 
 面向 Android 16 QPR2 的 AOSP 原型。独立 AgentDisplay 保持逻辑显示、窗口和输入路径。空闲时挂起受支持窗口的绘制，Pull 和 Push 按需生成屏幕图像。实现采用 T1，每屏保留一个 SF 建屏所需的内部辅助 Surface。
 
-[实现与接口](DESIGN.md) · [源码审计](SOURCE_AUDIT.md) · [Linux 构建与迁移](environment/LINUX_BUILD.md) · [本机实验报告](AgentDisplay_Prototype_V1_Report.md)
+[实现与接口](DESIGN.md) · [源码审计](SOURCE_AUDIT.md) · [Linux 构建与迁移](environment/LINUX_BUILD.md) · [修订验证报告](AgentDisplay_Prototype_V1_Revision_Report.md) · [初版基线报告](AgentDisplay_Prototype_V1_Report.md)
 
 | 目录 | 内容 |
 |---|---|
@@ -25,11 +25,11 @@ bash fixtures/hwui/build.sh
 "$ADB" -s "$DEVICE_SERIAL" install --no-incremental -r build/out/hwui/probe.apk
 
 python3 runtime/demo.py --serial "$DEVICE_SERIAL" --mode loop --out build/out/loop
-python3 runtime/demo.py --serial "$DEVICE_SERIAL" --mode push --out build/out/push
-python3 tests/system_smoke.py --serial "$DEVICE_SERIAL" --out build/out/system-smoke
+python3 runtime/demo.py --serial "$DEVICE_SERIAL" --mode push --late-planner --out build/out/push
+python3 tests/acceptance.py --serial "$DEVICE_SERIAL" --out build/out/acceptance-smoke
 ```
 
-Loop 使用真实截图、设备输入和 Act 后 Pull。Push 在夹具按钮移动后收取合并的事件与新图，丢弃旧的离线决策并点击新位置。两个演示均使用固定时间的本地决策，调用 Gemini 的次数为 0。
+Loop 用截图定位夹具按钮，并比对 Act 后的图片序号与独立点击 ACK。Push 运行异步 planner，较新的 OS 观察使旧 future 失效。两个演示的模型调用数为 0。
 
 ### CLI
 
@@ -45,11 +45,12 @@ observation_id=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["observ
 action=$("${client[@]}" act 360 640 --source "$observation_id")
 action_id=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["actionId"])' <<<"$action")
 "${client[@]}" pull --after "$action_id" --output build/out/observations
-"${client[@]}" subscribe --seconds 20 --output build/out/observations
+revision=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["interactionRevisionAtSnapshot"])' <<<"$observation")
+"${client[@]}" subscribe --after-revision "$revision" --seconds 20 --output build/out/push-observations
 "${client[@]}" release
 ```
 
-`subscribe` 可在第二个终端用同一 handle 运行。第一条控制记录为 `READY`。后续每个成功 Push 在同一个 transport frame 里包含事件元数据与 PNG。CLI 将 PNG 写入指定目录并输出 JSONL。
+`subscribe` 可在第二个终端用同一 handle 运行。READY 回显请求 revision 和当时的 journal head。订阅会补读该 revision 之后仍在历史中的事件。每个成功 Push 在同一 transport frame 内交付元数据和 PNG。用 journal 命令读取已确认事件及结果。
 
 ### 回归与本机基线
 
@@ -60,4 +61,22 @@ python3 tests/vd_baselines.py --serial "$DEVICE_SERIAL" --scene W2 --low-hz 30
 python3 tests/hwui_probe.py --adb "$ADB" --serial emulator-5554 --avd Mobile-Agent-test --refresh 30
 ```
 
-本机证据来自 Android 16 Google Play AVD，加载了测试 APK。系统补丁的 Soong 全量编译、镜像启动和 F01–F14 验收留待 Linux 环境。分阶段状态见[实验报告](AgentDisplay_Prototype_V1_Report.md)。Perfetto 采集用 `bash tests/trace.sh "$DEVICE_SERIAL" build/out/baselines.perfetto-trace`，在另一终端运行负载并用 `tests/trace_summary.py` 对齐 guest 时钟。
+本机证据来自 Android 16 Google Play AVD，加载了测试 APK。系统补丁的 Soong 全量编译、镜像启动和 F01–F14 验收留待 Linux 环境。分阶段状态和测试边界见[修订验证报告](AgentDisplay_Prototype_V1_Revision_Report.md)。Perfetto 采集用 `bash tests/trace.sh "$DEVICE_SERIAL" build/out/baselines.perfetto-trace`，在另一终端运行负载并用 `tests/trace_summary.py` 对齐 guest 时钟。
+
+## 固定设备验收
+
+先在同一个补丁镜像完成单轮 F01–F14，再按协议固定独立重复号。每次都使用新的输出目录。F05 传入本机 Perfetto Trace Processor 可执行文件。以下命令仍需设置设备序列号和已装好的测试 APK。
+
+```bash
+python3 tests/acceptance.py --serial "$DEVICE_SERIAL" --cases F01 --repeat 5   --out build/out/f01-repeated
+for scene in W1 W2 W3; do
+  python3 tests/acceptance.py --serial "$DEVICE_SERIAL" --cases F02 F06     --scene "$scene" --cycles 12 --think 4 --out "build/out/lifecycle-$scene"
+done
+for change in move disable remove insert popup ime rotation; do
+  python3 tests/acceptance.py --serial "$DEVICE_SERIAL" --cases F07     --change "$change" --out "build/out/push-$change"
+done
+python3 tests/acceptance.py --serial "$DEVICE_SERIAL" --cases F13   --displays 4 --out build/out/four-displays
+python3 tests/acceptance.py --serial "$DEVICE_SERIAL" --cases F05 --cycles 12   --think 4 --trace-processor "$TRACE_PROCESSOR" --out build/out/rendering-trace
+```
+
+普通 VD 的同监控规则对照可用 CLI create --control-hz 1，记录实际 mode、sink 和独立截图。配对性能测量在核心功能通过后启动。

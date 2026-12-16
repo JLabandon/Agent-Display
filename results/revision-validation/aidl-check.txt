@@ -1,0 +1,18 @@
+$ aidl --preprocess -I<frameworks/base/core/java> IWindowSession.aidl
+ERROR: .work/base/core/java/android/view/IWindowSession.aidl: Couldn't find import for class android.content.ClipData. Searched here:
+ - .work/base/core/java/
+ERROR: .work/base/core/java/android/view/IWindowSession.aidl: Couldn't find import for class android.graphics.Point. Searched here:
+ - .work/base/core/java/
+ERROR: .work/base/core/java/android/view/IWindowSession.aidl: Couldn't find import for class android.graphics.Rect. Searched here:
+ - .work/base/core/java/
+ERROR: .work/base/core/java/android/view/IWindowSession.aidl: Couldn't find import for class android.graphics.Region. Searched here:
+ - .work/base/core/java/
+ERROR: .work/base/core/java/android/view/IWindowSession.aidl: Couldn't find import for class android.os.Bundle. Searched here:
+ - .work/base/core/java/
+ERROR: .work/base/core/java/android/view/IWindowSession.aidl: Couldn't find import for class android.os.RemoteCallback. Searched here:
+ - .work/base/core/java/
+ERROR: .work/base/core/java/android/view/IWindowSession.aidl: Couldn't find import for class android.util.MergedConfiguration. Searched here:
+ - .work/base/core/java/
+ERROR: .work/base/core/java/android/view/IWindowSession.aidl: Couldn't find import for class android.view.Surface. Searched here:
+ - .work/base/core/java/
+Framework AIDL import closure unavailable in sparse worktree.

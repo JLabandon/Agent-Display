@@ -1,0 +1,30 @@
+[
+  {
+    "run": "B0-W1-20261215T210325Z",
+    "mode": "ordinary_VD_W1_smoke",
+    "width": 720,
+    "height": 1280,
+    "target_center": [
+      360,
+      640
+    ],
+    "pixel_state": 1,
+    "reported_click_acks": 1,
+    "matched": true,
+    "sha256": "a22bb467bbeae293bcc59cb0c2e21369d3e800b173de52a41027ce2ac2eea56d"
+  },
+  {
+    "run": "B0-W1-20261216T075741Z",
+    "mode": "ordinary_VD_W1_smoke",
+    "width": 720,
+    "height": 1280,
+    "target_center": [
+      360,
+      640
+    ],
+    "pixel_state": 1,
+    "reported_click_acks": 1,
+    "matched": true,
+    "sha256": "a22bb467bbeae293bcc59cb0c2e21369d3e800b173de52a41027ce2ac2eea56d"
+  }
+]

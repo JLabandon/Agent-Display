@@ -1,0 +1,11 @@
+{
+  "serial": "emulator-5554",
+  "scene": "W1",
+  "thinkSeconds": 4,
+  "cycles": 1,
+  "change": "move",
+  "ro.build.fingerprint": "google/sdk_gphone64_arm64/emu64a:16/BE2A.250530.026.D1/13818094:user/release-keys",
+  "ro.build.type": "user",
+  "ro.debuggable": "0",
+  "ro.product.cpu.abi": "arm64-v8a"
+}

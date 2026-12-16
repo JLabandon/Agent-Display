@@ -1,0 +1,25 @@
+Parsed 18 AOSP Java files
+frameworks/base forward and reverse patch checks passed (45034f0663f960d9ee5fb0a101a4732b71f6e2f4)
+frameworks/native forward and reverse patch checks passed (fcbde2bcff56ca1d7bec9cabf8bdca5e288bf103)
+Journal replay, reconnect, overflow and invalid cursor checks passed
+test_gap_fails_without_dispatch (test_event_loop.RuntimeTests.test_gap_fails_without_dispatch) ... ok
+test_gate_reject_waits_for_replacement (test_event_loop.RuntimeTests.test_gate_reject_waits_for_replacement) ... ok
+test_late_old_result_does_not_issue_input (test_event_loop.RuntimeTests.test_late_old_result_does_not_issue_input) ... ok
+test_ready_replays_changes_before_starting_first_plan (test_event_loop.RuntimeTests.test_ready_replays_changes_before_starting_first_plan) ... ok
+test_running_future_is_actually_cancelled (test_event_loop.RuntimeTests.test_running_future_is_actually_cancelled) ... ok
+test_stale_sequence_does_not_replace_latest_capture (test_event_loop.RuntimeTests.test_stale_sequence_does_not_replace_latest_capture) ... ok
+test_superseded_event_invalidates_until_image (test_event_loop.RuntimeTests.test_superseded_event_invalidates_until_image) ... ok
+test_handle_mode_and_exclusive_create (test_runtime.Transport.test_handle_mode_and_exclusive_create) ... ok
+test_owner_token_is_sent_outside_argv (test_runtime.Transport.test_owner_token_is_sent_outside_argv) ... ok
+test_reject_wrong_dimensions (test_runtime.Transport.test_reject_wrong_dimensions) ... ok
+test_reject_wrong_display_generation_and_serial (test_runtime.Transport.test_reject_wrong_display_generation_and_serial) ... ok
+test_separate_ready_delivery_and_failure (test_runtime.Transport.test_separate_ready_delivery_and_failure) ... ok
+test_truncated_and_oversized_frame (test_runtime.Transport.test_truncated_and_oversized_frame) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 0.040s
+
+OK
+d01bd01b7fd8d4234f506b4927a11c260a79ce1811d828e820b7c557dcc0da25  build/out/hwui/probe.apk
+b03601349c169b398c6b3358f34b3e0e7536e260ee380d7794bc3c6f34741e32  patches/frameworks-base.patch
+5b57b8b64eb47750b386c48a2de283903c82bb74db2afcd88101c0de33d29775  patches/frameworks-native.patch
