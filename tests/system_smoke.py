@@ -59,11 +59,12 @@ def run_case(client, case, out, think):
             second = client.create()
             try:
                 first_obs = verified(launch_ready(client, handle, ("--es", "scene", "W1")))
-                second_obs = verified(launch_ready(client, second, ("--es", "scene", "W1")))
+                client.launch(second, FIXTURE + "/.SecondaryWorkload", ("--es", "scene", "W1"))
+                second_obs = verified(client.pull(second))
                 if first_obs["displayId"] == second_obs["displayId"]:
                     raise RuntimeError("Logical ID collision")
                 denied = client.act(second, 360, 640, first_obs["observationId"])
-                if denied["dispatchStatus"] != "STALE_OBSERVATION":
+                if denied["dispatchStatus"] != "UNKNOWN_OBSERVATION":
                     raise RuntimeError("Cross-display source was accepted")
                 print(json.dumps(denied))
                 held = verified(client.pull(handle))

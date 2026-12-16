@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Run a real Observe/Think/Act loop with an offline deterministic planner."""
+"""Drive the native fixture with a real asynchronous offline planner."""
 import argparse
+import asyncio
 import contextlib
 import os
 from pathlib import Path
-import queue
+import re
 import subprocess
-import threading
 import time
 
 from agentdisplay import Client, print_json, save_frame
+from event_loop import Runtime
+from fixture_pixels import decode, state_code, target_center
 
 FIXTURE = "dev.jlab.agentdisplay.tests"
 COMPONENT = FIXTURE + "/.Workload"
@@ -22,12 +24,13 @@ def verified(frame):
     return metadata
 
 
-def launch_ready(client, handle, extras):
+def launch_ready(client, handle, extras, *, allow_unverified=False):
     client.launch(handle, COMPONENT, extras)
     for attempt in range(5):
         try:
             frame = client.pull(handle)
-            verified(frame)
+            if not allow_unverified:
+                verified(frame)
             return frame
         except RuntimeError:
             if attempt == 4:
@@ -35,68 +38,59 @@ def launch_ready(client, handle, extras):
             time.sleep(.15)
 
 
-def wait_ready(client, handle, events, seconds):
-    def receive():
-        try:
-            for frame in client.subscribe(handle, seconds):
-                events.put(frame, timeout=2)
-        except Exception as error:
-            events.put(error, timeout=2)
+class DeviceTransport:
+    def __init__(self, client, handle, output):
+        self.client, self.handle, self.output = client, handle, output
 
-    threading.Thread(target=receive, daemon=True).start()
-    try:
-        frame = events.get(timeout=5)
-    except queue.Empty as error:
-        raise RuntimeError("Push subscription did not confirm readiness") from error
-    if isinstance(frame, Exception):
-        raise frame
-    if frame[0].get("type") != "READY":
-        raise RuntimeError("Subscription did not establish a baseline")
+    async def watch(self, seconds, after):
+        async with contextlib.aclosing(self.client.watch(self.handle, seconds, after)) as stream:
+            async for frame in stream:
+                print_json(save_frame(frame, self.output))
+                yield frame
+
+    def act(self, x, y, observation):
+        return self.client.act(self.handle, x, y, observation)
+
+    def pull_after(self, action_id):
+        return self.client.pull(self.handle, after=action_id)
 
 
-def run(client, handle, mode, out, think_seconds):
+def fixture_events(client, display):
+    root = client.run("shell", "logcat", "-d", "-s", "-v", "brief",
+                      "AgentDisplayFixture:I").decode(errors="replace")
+    pattern = r": (\d+) (\d+) (\d+) ([a-z_]+) (\d+) (\d+)$"
+    return [dict(guestNs=int(t), display=int(d), slot=int(s), kind=k, value=int(v), state=int(n))
+            for t, d, s, k, v, n in re.findall(pattern, root, re.MULTILINE)
+            if int(d) == display]
+
+
+def run(client, handle, mode, out, think_seconds, *, allow_unverified=False, late_planner=False):
     extras = ("--es", "scene", "W1")
     if mode == "push":
         extras += ("--es", "change", "move", "--ei", "change_ms", "3500")
-    initial = launch_ready(client, handle, extras)
-    observation = verified(initial)
+    initial = launch_ready(client, handle, extras, allow_unverified=allow_unverified)
     print_json(save_frame(initial, out))
-    x, y = observation["width"] / 2, observation["height"] / 2
-    if mode == "push":
-        events = queue.Queue(maxsize=32)
-        wait_ready(client, handle, events, 20)
-        started = time.monotonic()
-        try:
-            frame = events.get(timeout=think_seconds)
-        except queue.Empty as error:
-            raise RuntimeError("Push did not arrive during the offline decision") from error
-        discarded = time.monotonic_ns()
-        if isinstance(frame, Exception):
-            raise frame
-        push = verified(frame)
-        if push.get("trigger") != "PUSH" or "WIDGET" not in push.get("changedKinds", []):
-            raise RuntimeError("Expected native widget movement")
-        if push["interactionRevisionAtSnapshot"] <= observation["interactionRevisionAtSnapshot"]:
-            raise RuntimeError("Push revision did not advance")
-        print_json(save_frame(frame, out))
-        print_json({"planner": "DISCARD", "generation": 1,
-                    "observationId": observation["observationId"], "hostNs": discarded})
-        # Deliver the first mock result after replacement to exercise stale-result rejection.
-        time.sleep(max(0, think_seconds - (time.monotonic() - started)))
-        print_json({"planner": "REJECT_RESULT", "generation": 1, "currentGeneration": 2,
-                    "hostNs": time.monotonic_ns()})
-        observation = push
-        y += 180
-    else:
-        time.sleep(think_seconds)
 
-    action = client.act(handle, x, y, observation["observationId"])
-    print_json(action)
-    if action["dispatchStatus"] != "INPUT_FINISHED":
-        raise RuntimeError("Tap failed: " + action["dispatchStatus"])
-    updated = client.pull(handle, after=action["actionId"])
-    verified(updated)
+    async def plan(epoch, frame):
+        # Delay is for the controlled offline workload. The actual target comes from this frame.
+        await asyncio.sleep(think_seconds if epoch == 1 else think_seconds / 2)
+        return await asyncio.to_thread(lambda: target_center(decode(frame[1])))
+
+    runtime = Runtime(DeviceTransport(client, handle, out), plan, print_json,
+                      allow_unverified=allow_unverified, cancel_planner=not late_planner)
+    action, updated = asyncio.run(runtime.run(initial, subscribe=mode == "push",
+                                              timeout=max(20, 4 * think_seconds)))
     print_json(save_frame(updated, out))
+    code = state_code(decode(updated[1]))
+    events = fixture_events(client, handle["displayId"])
+    taps = [event for event in events if event["kind"] == "tap_ack"
+            and action["dispatchNs"] <= event["guestNs"] <= updated[0]["captureStartNs"]]
+    print_json({"oracle": {"imageState": code, "tapEvents": taps}})
+    if len(taps) != 1 or taps[0]["state"] != code:
+        raise RuntimeError("Fixture ACK and screenshot state do not agree")
+    if mode == "push" and not any(event["kind"] == "change_move"
+                                  and event["guestNs"] < taps[0]["guestNs"] for event in events):
+        raise RuntimeError("Executed before the fixture movement")
     return action
 
 
@@ -106,14 +100,19 @@ def main():
     parser.add_argument("--serial", required=True)
     parser.add_argument("--mode", choices=("loop", "push"), required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--think", type=float, default=4.0)
+    parser.add_argument("--think", type=float)
+    parser.add_argument("--late-planner", action="store_true")
+    parser.add_argument("--experimental-unverified", action="store_true",
+                        help="Allow known scoped UNVERIFIED images with the server gate off")
     args = parser.parse_args()
-    if args.think <= 0:
+    think = args.think if args.think is not None else 8.0 if args.mode == "push" else 4.0
+    if think <= 0:
         parser.error("--think must be positive")
     client = Client(args.adb, args.serial)
-    handle = client.create()
+    handle = client.create(gate=not args.experimental_unverified)
     try:
-        run(client, handle, args.mode, args.out, args.think)
+        run(client, handle, args.mode, args.out, think, allow_unverified=args.experimental_unverified,
+            late_planner=args.late_planner)
     finally:
         with contextlib.suppress(RuntimeError, subprocess.TimeoutExpired):
             client.release(handle)

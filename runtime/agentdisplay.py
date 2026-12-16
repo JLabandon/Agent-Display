@@ -79,10 +79,13 @@ class Client:
             raise RuntimeError(message or "ADB command failed")
         return result.stdout
 
-    def create(self, width=720, height=1280, density=320, gate=True, suspend=True):
-        handle = json.loads(self.run("shell", "cmd", "display", "agentdisplay", "create",
-                                     str(width), str(height), str(density),
-                                     str(int(gate)), str(int(suspend))))
+    def create(self, width=720, height=1280, density=320, gate=True, suspend=True, control_hz=None):
+        arguments = ["cmd", "display", "agentdisplay",
+                     "create" if control_hz is None else "control",
+                     str(width), str(height), str(density), str(int(gate)), str(int(suspend))]
+        if control_hz is not None:
+            arguments.append(str(control_hz))
+        handle = json.loads(self.run("shell", *arguments))
         handle["adbSerial"] = self.serial
         return handle
 
@@ -98,6 +101,9 @@ class Client:
 
     def command(self, operation, handle, *args):
         return self.run("shell", *self.arguments(operation, handle, *args), stdin=self.auth(handle))
+
+    def control_surface(self, handle, attached):
+        return json.loads(self.command("control-surface", handle, int(attached)))
 
     def journal(self, handle, after=0):
         return json.loads(self.command("journal", handle, after))
@@ -238,6 +244,7 @@ def main():
     create.add_argument("--density", type=int, default=320)
     create.add_argument("--ungated", action="store_true")
     create.add_argument("--always-draw", action="store_true")
+    create.add_argument("--control-hz", type=int, help="Create a regular VD with the same observer")
     commands.add_parser("status")
     commands.add_parser("release")
     launch = commands.add_parser("launch")
@@ -269,7 +276,8 @@ def main():
     client = Client(opts.adb, opts.serial)
     if opts.command == "create":
         handle = client.create(opts.width, opts.height, opts.density,
-                               gate=not opts.ungated, suspend=not opts.always_draw)
+                               gate=not opts.ungated, suspend=not opts.always_draw,
+                               control_hz=opts.control_hz)
         try:
             write_handle(opts.handle, handle)
         except Exception:

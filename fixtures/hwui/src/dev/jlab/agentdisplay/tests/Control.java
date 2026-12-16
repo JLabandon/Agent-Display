@@ -7,6 +7,12 @@ import android.graphics.HardwareRenderer;
 
 public final class Control extends BroadcastReceiver {
     @Override public void onReceive(Context context, Intent intent) {
+        if (intent.hasExtra("fixture_change")) {
+            boolean didChange = Workload.stimulate(intent.getIntExtra("display", -1),
+                    intent.getStringExtra("fixture_change"));
+            setResultCode(didChange ? 1 : -1);
+            return;
+        }
         if (intent.hasExtra("surface") && Main.current != null) {
             Main.current.attach(intent.getBooleanExtra("surface", true));
             return;

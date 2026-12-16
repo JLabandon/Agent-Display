@@ -7,6 +7,14 @@
         <activity android:name=".Probe" android:exported="true" android:allowEmbedded="true"/>
         <activity android:name=".Workload" android:exported="true" android:allowEmbedded="true"
             android:launchMode="standard"/>
+        <activity android:name=".SecondaryWorkload" android:exported="true"
+            android:allowEmbedded="true" android:taskAffinity="dev.jlab.agentdisplay.tests.second"/>
+        <activity android:name=".SecondaryWorkload$Third" android:exported="true"
+            android:allowEmbedded="true" android:taskAffinity="dev.jlab.agentdisplay.tests.third"/>
+        <activity android:name=".SecondaryWorkload$Fourth" android:exported="true"
+            android:allowEmbedded="true" android:taskAffinity="dev.jlab.agentdisplay.tests.fourth"/>
+        <activity android:name=".LifecycleWorkload" android:exported="true"
+            android:allowEmbedded="true" android:taskAffinity="dev.jlab.agentdisplay.tests.lifecycle"/>
         <receiver android:name=".Control" android:exported="true" android:permission="android.permission.DUMP"/>
     </application>
 </manifest>

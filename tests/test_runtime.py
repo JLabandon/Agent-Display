@@ -46,6 +46,13 @@ class Transport(unittest.TestCase):
         with self.assertRaises(ValueError):
             Client("adb", "second").arguments("pull", handle)
 
+    def test_owner_token_is_sent_outside_argv(self):
+        handle = {"displayId": 1, "generation": "32198eae-1e9d-4d10-8b69-ac6f8ebc18ca",
+                  "ownerToken": "6fb26978-8a65-44ef-a393-b75a78976993", "adbSerial": "device"}
+        client = Client("adb", "device")
+        self.assertNotIn(handle["ownerToken"], client.arguments("status", handle))
+        self.assertEqual(client.auth(handle), (handle["ownerToken"] + "\n").encode())
+
     def test_handle_mode_and_exclusive_create(self):
         with tempfile.TemporaryDirectory() as directory:
             target = Path(directory) / "session.json"

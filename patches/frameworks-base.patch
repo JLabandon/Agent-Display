@@ -312,10 +312,10 @@ index 959a4f39..4ef4730d 100644
              int oldX = mScrollX;
              int oldY = mScrollY;
 diff --git a/core/java/android/view/ViewRootImpl.java b/core/java/android/view/ViewRootImpl.java
-index fa1c190e..decab721 100644
+index fa1c190e..985faae2 100644
 --- a/core/java/android/view/ViewRootImpl.java
 +++ b/core/java/android/view/ViewRootImpl.java
-@@ -2467,6 +2467,42 @@ public final class ViewRootImpl implements ViewParent,
+@@ -2467,6 +2467,43 @@ public final class ViewRootImpl implements ViewParent,
          mInsetsController.onControlsChanged(controls);
      }
  
@@ -342,6 +342,7 @@ index fa1c190e..decab721 100644
 +        if (mView == null || !mAdded || mAgentWatchedDisplay != mDisplay.getDisplayId()) {
 +            return;
 +        }
++        Trace.instant(Trace.TRACE_TAG_VIEW, "AgentDisplay#widgetSnapshot");
 +        mAgentExternalProducer = AgentDisplayViewState.hasExternalView(mView);
 +        final String digest = (mWindowAttributes.flags & WindowManager.LayoutParams.FLAG_SECURE) != 0
 +                ? "UNKNOWN" : AgentDisplayViewState.snapshot(mView);
@@ -358,7 +359,7 @@ index fa1c190e..decab721 100644
      private final DisplayListener mDisplayListener = new DisplayListener() {
          @Override
          public void onDisplayChanged(int displayId) {
-@@ -2474,6 +2510,12 @@ public final class ViewRootImpl implements ViewParent,
+@@ -2474,6 +2511,12 @@ public final class ViewRootImpl implements ViewParent,
                  Slog.i(mTag, "Received onDisplayChanged - " + mView);
              }
              if (mView != null && mDisplay.getDisplayId() == displayId) {
@@ -371,7 +372,20 @@ index fa1c190e..decab721 100644
                  final int oldDisplayState = mAttachInfo.mDisplayState;
                  final int newDisplayState = mDisplay.getState();
                  if (mExtraDisplayListenerLogging) {
-@@ -4291,6 +4333,7 @@ public final class ViewRootImpl implements ViewParent,
+@@ -2531,6 +2574,12 @@ public final class ViewRootImpl implements ViewParent,
+ 
+         // Get new instance of display based on current display adjustments. It may be updated later
+         // if moving between the displays also involved a configuration change.
++        mAgentWatchedDisplay = Display.INVALID_DISPLAY;
++        mAgentLastStructure = null;
++        mAgentExternalProducer = true;
++        mHandler.removeCallbacks(mAgentStructureSnapshot);
++        mAgentStructureScheduled = false;
++        mAgentWasSuspended = false;
+         updateInternalDisplay(displayId, mView.getResources());
+         mImeFocusController.onMovedToDisplay();
+         mAttachInfo.mDisplayState = mDisplay.getState();
+@@ -4291,6 +4340,7 @@ public final class ViewRootImpl implements ViewParent,
                  || mAttachInfo.mRecomputeGlobalAttributes;
          if (didLayout) {
              performLayout(lp, mWidth, mHeight);
@@ -379,7 +393,7 @@ index fa1c190e..decab721 100644
  
              // By this point all views have been sized and positioned
              // We can compute the transparent area
-@@ -5545,6 +5588,96 @@ public final class ViewRootImpl implements ViewParent,
+@@ -5545,6 +5595,96 @@ public final class ViewRootImpl implements ViewParent,
          });
      }
  
@@ -476,7 +490,7 @@ index fa1c190e..decab721 100644
      private boolean performDraw(@Nullable SurfaceSyncGroup surfaceSyncGroup) {
          mLastPerformDrawSkippedReason = null;
          if (mAttachInfo.mDisplayState == Display.STATE_OFF && !mReportNextDraw) {
-@@ -5559,6 +5692,17 @@ public final class ViewRootImpl implements ViewParent,
+@@ -5559,6 +5699,17 @@ public final class ViewRootImpl implements ViewParent,
              return false;
          }
  
@@ -494,7 +508,7 @@ index fa1c190e..decab721 100644
          if (mLastDrawScreenOff) {
              logAndTrace("Resumed drawing after screen turned on");
              mLastDrawScreenOff = false;
-@@ -10329,6 +10473,9 @@ public final class ViewRootImpl implements ViewParent,
+@@ -10329,6 +10480,9 @@ public final class ViewRootImpl implements ViewParent,
              mInsetsController.onControlsChanged(null);
  
              mAdded = false;
@@ -504,7 +518,7 @@ index fa1c190e..decab721 100644
              AnimationHandler.removeRequestor(this);
          }
          handleSyncRequestWhenNoAsyncDraw(mActiveSurfaceSyncGroup, mHasPendingTransactions,
-@@ -12010,6 +12157,14 @@ public final class ViewRootImpl implements ViewParent,
+@@ -12010,6 +12164,14 @@ public final class ViewRootImpl implements ViewParent,
          @Override
          public void executeCommand(String command, String parameters, ParcelFileDescriptor out) {
              final ViewRootImpl viewAncestor = mViewAncestor.get();
@@ -520,9 +534,18 @@ index fa1c190e..decab721 100644
                  final View view = viewAncestor.mView;
                  if (view != null) {
 diff --git a/core/java/android/window/ScreenCaptureInternal.java b/core/java/android/window/ScreenCaptureInternal.java
-index f8b74bba..7fbf2f6f 100644
+index f8b74bba..23ba71c0 100644
 --- a/core/java/android/window/ScreenCaptureInternal.java
 +++ b/core/java/android/window/ScreenCaptureInternal.java
+@@ -57,7 +57,7 @@ public class ScreenCaptureInternal {
+             long captureListener, boolean sync);
+ 
+     private static native long nativeCreateScreenCaptureListener(
+-            ObjIntConsumer<ScreenshotHardwareBuffer> consumer);
++            ObjIntConsumer<ScreenshotHardwareBuffer> consumer, int fenceTimeoutMs);
+ 
+     private static native void nativeWriteListenerToParcel(long nativeObject, Parcel out);
+ 
 @@ -635,12 +635,14 @@ public class ScreenCaptureInternal {
          private final IBinder mDisplayToken;
          private final int mWidth;
@@ -555,8 +578,23 @@ index f8b74bba..7fbf2f6f 100644
  
              /**
               * Construct a new {@link LayerCaptureArgs} with the set parameters. The builder
+@@ -794,7 +806,13 @@ public class ScreenCaptureInternal {
+          * @param consumer The callback invoked when the screen capture is complete.
+          */
+         public ScreenCaptureListener(ObjIntConsumer<ScreenshotHardwareBuffer> consumer) {
+-            mNativeObject = nativeCreateScreenCaptureListener(consumer);
++            this(consumer, 0);
++        }
++
++        /** @hide Supply a finite fence budget for an internal capture request. */
++        public ScreenCaptureListener(ObjIntConsumer<ScreenshotHardwareBuffer> consumer,
++                int fenceTimeoutMs) {
++            mNativeObject = nativeCreateScreenCaptureListener(consumer, fenceTimeoutMs);
+             sRegistry.registerNativeAllocation(this, mNativeObject);
+         }
+ 
 diff --git a/core/jni/android_window_ScreenCapture.cpp b/core/jni/android_window_ScreenCapture.cpp
-index 5458b18c..6a1b6287 100644
+index 5458b18c..e03953a9 100644
 --- a/core/jni/android_window_ScreenCapture.cpp
 +++ b/core/jni/android_window_ScreenCapture.cpp
 @@ -88,6 +88,7 @@ static struct {
@@ -567,7 +605,44 @@ index 5458b18c..6a1b6287 100644
  } gDisplayCaptureArgsClassInfo;
  
  static struct {
-@@ -264,6 +265,19 @@ static DisplayCaptureArgs displayCaptureArgsFromObject(JNIEnv* env,
+@@ -113,7 +114,8 @@ static void checkAndClearException(JNIEnv* env, const char* methodName) {
+ 
+ class ScreenCaptureListenerWrapper : public gui::BnScreenCaptureListener {
+ public:
+-    explicit ScreenCaptureListenerWrapper(JNIEnv* env, jobject jobject) {
++    ScreenCaptureListenerWrapper(JNIEnv* env, jobject jobject, int fenceTimeoutMs)
++          : mFenceTimeoutMs(fenceTimeoutMs) {
+         env->GetJavaVM(&mVm);
+         mConsumerObject = env->NewGlobalRef(jobject);
+     }
+@@ -146,7 +148,17 @@ public:
+             checkAndClearException(env, "accept");
+             return binder::Status::ok();
+         }
+-        captureResults.fenceResult.value()->waitForever(LOG_TAG);
++        const auto& fence = captureResults.fenceResult.value();
++        if (mFenceTimeoutMs > 0) {
++            status_t status = fence->wait(mFenceTimeoutMs);
++            if (status != OK) {
++                env->CallVoidMethod(mConsumerObject, gConsumerClassInfo.accept, nullptr, status);
++                checkAndClearException(env, "accept");
++                return binder::Status::ok();
++            }
++        } else {
++            fence->waitForever(LOG_TAG);
++        }
+         auto jhardwareBuffer = ScopedLocalRef<jobject>(
+                 env, android_hardware_HardwareBuffer_createFromAHardwareBuffer(
+                         env, captureResults.buffer->toAHardwareBuffer()));
+@@ -185,6 +197,7 @@ public:
+ 
+ private:
+     jobject mConsumerObject;
++    const int mFenceTimeoutMs;
+     JavaVM* mVm;
+ 
+     JNIEnv* getenv() {
+@@ -264,6 +277,19 @@ static DisplayCaptureArgs displayCaptureArgsFromObject(JNIEnv* env,
              env->GetIntField(displayCaptureArgsObject, gDisplayCaptureArgsClassInfo.width);
      displayCaptureArgs.height =
              env->GetIntField(displayCaptureArgsObject, gDisplayCaptureArgsClassInfo.height);
@@ -587,7 +662,29 @@ index 5458b18c..6a1b6287 100644
      return displayCaptureArgs;
  }
  
-@@ -403,6 +417,8 @@ int register_android_window_ScreenCapture(JNIEnv* env) {
+@@ -299,9 +325,10 @@ static jint nativeCaptureLayers(JNIEnv* env, jclass clazz, jobject layerCaptureA
+     return ScreenshotClient::captureLayers(layerCaptureArgs, captureListener, sync);
+ }
+ 
+-static jlong nativeCreateScreenCaptureListener(JNIEnv* env, jclass clazz, jobject consumerObj) {
++static jlong nativeCreateScreenCaptureListener(JNIEnv* env, jclass clazz,
++                                               jobject consumerObj, jint fenceTimeoutMs) {
+     sp<gui::IScreenCaptureListener> listener =
+-            sp<ScreenCaptureListenerWrapper>::make(env, consumerObj);
++            sp<ScreenCaptureListenerWrapper>::make(env, consumerObj, fenceTimeoutMs);
+     listener->incStrong((void*)nativeCreateScreenCaptureListener);
+     return reinterpret_cast<jlong>(listener.get());
+ }
+@@ -358,7 +385,7 @@ static const JNINativeMethod sScreenCaptureMethods[] = {
+             (void*)nativeCaptureDisplay },
+     {"nativeCaptureLayers",  "(Landroid/window/ScreenCaptureInternal$LayerCaptureArgs;JZ)I",
+             (void*)nativeCaptureLayers },
+-    {"nativeCreateScreenCaptureListener", "(Ljava/util/function/ObjIntConsumer;)J",
++    {"nativeCreateScreenCaptureListener", "(Ljava/util/function/ObjIntConsumer;I)J",
+             (void*)nativeCreateScreenCaptureListener },
+     {"nativeWriteListenerToParcel", "(JLandroid/os/Parcel;)V", (void*)nativeWriteListenerToParcel },
+     {"nativeReadListenerFromParcel", "(Landroid/os/Parcel;)J",
+@@ -403,6 +430,8 @@ int register_android_window_ScreenCapture(JNIEnv* env) {
              GetFieldIDOrDie(env, displayCaptureArgsClazz, "mWidth", "I");
      gDisplayCaptureArgsClassInfo.height =
              GetFieldIDOrDie(env, displayCaptureArgsClazz, "mHeight", "I");
@@ -872,10 +969,10 @@ index 00000000..4055086e
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayService.java b/services/core/java/com/android/server/display/AgentDisplayService.java
 new file mode 100644
-index 00000000..ebcbb90b
+index 00000000..b9d0ade1
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayService.java
-@@ -0,0 +1,1163 @@
+@@ -0,0 +1,1265 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -895,11 +992,18 @@ index 00000000..ebcbb90b
 +
 +import android.app.ActivityManager;
 +import android.graphics.Bitmap;
++import android.graphics.PixelFormat;
++import android.hardware.display.DisplayManager;
++import android.hardware.display.IVirtualDisplayCallback;
++import android.hardware.display.VirtualDisplayConfig;
++import android.media.ImageReader;
 +import android.hardware.input.InputManager;
 +import android.hardware.input.InputManagerGlobal;
 +import android.os.Binder;
 +import android.os.Build;
 +import android.os.IBinder;
++import android.os.Handler;
++import android.os.HandlerThread;
 +import android.os.ParcelFileDescriptor;
 +import android.os.Process;
 +import android.os.ResultReceiver;
@@ -952,6 +1056,7 @@ index 00000000..ebcbb90b
 +import java.util.concurrent.ThreadPoolExecutor;
 +import java.util.concurrent.TimeUnit;
 +import java.util.concurrent.locks.ReentrantLock;
++import java.util.concurrent.atomic.AtomicLong;
 +
 +/** Research transport over an authorized ADB shell on debuggable builds. */
 +final class AgentDisplayService implements AgentDisplayEvents {
@@ -971,8 +1076,33 @@ index 00000000..ebcbb90b
 +            TimeUnit.SECONDS, new ArrayBlockingQueue<>(32),
 +            work -> new Thread(work, "AgentDisplay-enroll"));
 +
++    private Handler mControlDrain;
++
++    private static final class Control {
++        final IVirtualDisplayCallback callback = new IVirtualDisplayCallback.Stub() {
++            @Override public void onPaused() {}
++            @Override public void onResumed() {}
++            @Override public void onStopped() {}
++        };
++        final ImageReader sink;
++        final AtomicLong frames = new AtomicLong();
++
++        Control(int width, int height, Handler handler) {
++            sink = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2);
++            sink.setOnImageAvailableListener(reader -> {
++                try (var image = reader.acquireLatestImage()) {
++                    if (image != null) frames.incrementAndGet();
++                } catch (IllegalStateException ignored) {
++                    // A release may have closed the reader.
++                }
++            }, handler);
++        }
++    }
++
 +    private static final class Session {
-+        final AgentDisplayAdapter.Device device;
++        final DisplayDevice device;
++        final int logicalId;
++        final Control control;
 +        final String generation;
 +        final String token;
 +        final int user;
@@ -999,9 +1129,11 @@ index 00000000..ebcbb90b
 +        String lastError = "";
 +        String freshness = "UNOBSERVED";
 +
-+        Session(AgentDisplayAdapter.Device device, String generation, String token, int user,
-+                boolean gate, boolean suspend) {
++        Session(DisplayDevice device, int logicalId, Control control, String generation,
++                String token, int user, boolean gate, boolean suspend) {
 +            this.device = device;
++            this.logicalId = logicalId;
++            this.control = control;
 +            this.generation = generation;
 +            this.token = token;
 +            this.user = user;
@@ -1017,7 +1149,7 @@ index 00000000..ebcbb90b
 +
 +    private record Sample(Snapshot snapshot, long revision) {}
 +
-+    private record Capture(byte[] image, long bufferReadyNs, long encodingEndNs) {}
++    private record Capture(byte[] image, long bufferId, long bufferReadyNs, long encodingEndNs) {}
 +
 +    private record Delivery(JSONObject metadata, byte[] image) {}
 +
@@ -1135,7 +1267,7 @@ index 00000000..ebcbb90b
 +        }
 +        try {
 +            window.client().executeCommand("AGENT_DISPLAY_VIEW_STATE",
-+                    session.device.logicalId + (watch ? ":watch" : ":unwatch"), null);
++                    session.logicalId + (watch ? ":watch" : ":unwatch"), null);
 +        } catch (android.os.RemoteException ignored) {
 +            // A removed window independently changes the WMS snapshot.
 +        }
@@ -1185,7 +1317,7 @@ index 00000000..ebcbb90b
 +                    new ShellCommand() {
 +                        @Override
 +                        public int onCommand(String operation) {
-+                            return runCommand(this, operation, receivedNs);
++                            return runCommand(this, operation, receivedNs, descriptors[0].getFileDescriptor());
 +                        }
 +
 +                        @Override
@@ -1234,28 +1366,36 @@ index 00000000..ebcbb90b
 +        return new String(line, 0, 36, StandardCharsets.US_ASCII);
 +    }
 +
-+    private int runCommand(ShellCommand shell, String command, long receivedNs) {
++    private int runCommand(ShellCommand shell, String command, long receivedNs,
++            FileDescriptor authInput) {
 +        if (command == null || "help".equals(command)) {
 +            shell.onHelp();
 +            return 0;
 +        }
 +        final long identity = Binder.clearCallingIdentity();
 +        try {
-+            if ("create".equals(command)) {
++            if ("create".equals(command) || "control".equals(command)) {
 +                final int width = integer(shell, 64, 1920);
 +                final int height = integer(shell, 64, 1920);
 +                final int density = integer(shell, 72, 640);
 +                final boolean gate = integer(shell, 0, 1) == 1;
 +                final boolean suspend = integer(shell, 0, 1) == 1;
++                final int controlRate = "control".equals(command) ? integer(shell, 0, 120) : -1;
 +                rejectTrailing(shell);
-+                final Session session = create(width, height, density, gate, suspend);
-+                final JSONObject result = status(session);
-+                result.put("ownerToken", session.token);
-+                shell.getOutPrintWriter().println(result);
-+                return 0;
++                final Session session = create(width, height, density, gate,
++                        controlRate < 0 && suspend, controlRate);
++                try {
++                    final JSONObject result = status(session);
++                    result.put("ownerToken", session.token);
++                    shell.getOutPrintWriter().println(result);
++                    return 0;
++                } catch (Exception error) {
++                    close(session);
++                    throw error;
++                }
 +            }
 +            final String generation = shell.getNextArgRequired();
-+            final Session session = lookup(generation, readOwnerToken(shell.getInFileDescriptor()));
++            final Session session = lookup(generation, readOwnerToken(authInput));
 +            switch (command) {
 +                case "status" -> {
 +                    rejectTrailing(shell);
@@ -1265,6 +1405,14 @@ index 00000000..ebcbb90b
 +                    rejectTrailing(shell);
 +                    close(session);
 +                    shell.getOutPrintWriter().println("{\"released\":true}");
++                }
++                case "control-surface" -> {
++                    final boolean attached = integer(shell, 0, 1) == 1;
++                    rejectTrailing(shell);
++                    if (session.control == null) throw new IllegalArgumentException("NOT_A_CONTROL_VD");
++                    mDms.setAgentControlSurface(session.control.callback,
++                            attached ? session.control.sink.getSurface() : null);
++                    shell.getOutPrintWriter().println(status(session));
 +                }
 +                case "pull" -> {
 +                    final String request = identifier(shell.getNextArgRequired());
@@ -1346,7 +1494,8 @@ index 00000000..ebcbb90b
 +        }
 +    }
 +
-+    private Session create(int width, int height, int density, boolean gate, boolean suspend) {
++    private Session create(int width, int height, int density, boolean gate, boolean suspend,
++            int controlRate) {
 +        final int user = ActivityManager.getCurrentUser();
 +        final String generation = UUID.randomUUID().toString();
 +        final Session session;
@@ -1354,18 +1503,47 @@ index 00000000..ebcbb90b
 +            if (mSessions.size() >= MAX_DISPLAYS) {
 +                throw new IllegalStateException("DISPLAY_LIMIT");
 +            }
-+            final var device = mDms.createAgentDisplay(generation, Process.SHELL_UID,
-+                    width, height, density, suspend);
-+            session = new Session(device, generation, UUID.randomUUID().toString(),
-+                    user, gate, suspend);
++            final String token = UUID.randomUUID().toString();
++            if (controlRate < 0) {
++                final var device = mDms.createAgentDisplay(generation, Process.SHELL_UID,
++                        width, height, density, suspend);
++                session = new Session(device, device.logicalId, null, generation, token,
++                        user, gate, suspend);
++            } else {
++                if (mControlDrain == null) {
++                    final HandlerThread thread = new HandlerThread("AgentDisplay-control-sink");
++                    thread.start();
++                    mControlDrain = new Handler(thread.getLooper());
++                }
++                final Control control = new Control(width, height, mControlDrain);
++                try {
++                    final var config = new VirtualDisplayConfig.Builder(
++                            "AgentDisplay VD control", width, height, density)
++                            .setRequestedRefreshRate(controlRate).setSurface(control.sink.getSurface())
++                            .setFlags(DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
++                                    | DisplayManager.VIRTUAL_DISPLAY_FLAG_TRUSTED
++                                    | DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_FOCUS
++                                    | DisplayManager.VIRTUAL_DISPLAY_FLAG_STEAL_TOP_FOCUS_DISABLED
++                                    | DisplayManager.VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL
++                                    | DisplayManager.VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH)
++                            .build();
++                    final var binding = mDms.createAgentControlDisplay(control.callback, config,
++                            "virtual:com.android.shell,agent-control-" + generation);
++                    session = new Session(binding.device(), binding.logicalId(), control,
++                            generation, token, user, gate, false);
++                } catch (RuntimeException e) {
++                    control.sink.close();
++                    throw e;
++                }
++            }
 +            mSessions.put(generation, session);
-+            mTracked.put(device.logicalId, session);
++            mTracked.put(session.logicalId, session);
 +        }
 +        BackgroundThread.getHandler().postDelayed(() -> expire(session), 5000);
 +        try {
-+            displayChanged(session.device.logicalId, info(session));
++            displayChanged(session.logicalId, info(session));
 +            final WindowManagerInternal wm = LocalServices.getService(WindowManagerInternal.class);
-+            windows(session.device.logicalId, wm.getAgentDisplayWindows(session.device.logicalId),
++            windows(session.logicalId, wm.getAgentDisplayWindows(session.logicalId),
 +                    SystemClock.elapsedRealtimeNanos());
 +            return session;
 +        } catch (RuntimeException e) {
@@ -1412,12 +1590,20 @@ index 00000000..ebcbb90b
 +            }
 +            session.closed = true;
 +            mSessions.remove(session.generation);
-+            mTracked.remove(session.device.logicalId, session);
++            mTracked.remove(session.logicalId, session);
 +        }
 +        synchronized (session) {
 +            session.notifyAll();
 +        }
-+        mDms.destroyAgentDisplay(session.device);
++        if (session.control == null) {
++            mDms.destroyAgentDisplay((AgentDisplayAdapter.Device) session.device);
++        } else {
++            try {
++                mDms.releaseAgentControlDisplay(session.control.callback);
++            } finally {
++                session.control.sink.close();
++            }
++        }
 +    }
 +
 +    private DisplayInfo info(Session session) {
@@ -1425,7 +1611,7 @@ index 00000000..ebcbb90b
 +            throw new IllegalStateException("DISPLAY_CLOSED");
 +        }
 +        final DisplayInfo result = mDms.getAgentDisplayInfo(session.device);
-+        if (result == null || (result.flags & Display.FLAG_AGENT_DISPLAY) == 0) {
++        if (result == null) {
 +            throw new IllegalStateException("DISPLAY_GONE");
 +        }
 +        return result;
@@ -1454,12 +1640,15 @@ index 00000000..ebcbb90b
 +        synchronized (mSessions) {
 +            result.put("leaseRemainingMs", Math.max(0, session.expires - SystemClock.uptimeMillis()));
 +        }
++        if (session.control != null) result.put("sinkFrames", session.control.frames.get());
 +        return result.put("displayState", Display.stateToString(info.state))
-+                .put("revisionGate", session.gate).put("outputMode", "T1_CAPTURE_ONLY");
++                .put("revisionGate", session.gate)
++                .put("outputMode", session.control == null ? "T1_CAPTURE_ONLY" : "VD_CONTROL")
++                .put("refreshHz", info.getMode().getRefreshRate());
 +    }
 +
 +    private static JSONObject displayFields(Session session, DisplayInfo info) throws Exception {
-+        return new JSONObject().put("protocol", 1).put("displayId", session.device.logicalId)
++        return new JSONObject().put("protocol", 1).put("displayId", session.logicalId)
 +                .put("generation", session.generation).put("userId", session.user)
 +                .put("captureLocator", session.device.getUniqueId())
 +                .put("width", info.logicalWidth).put("height", info.logicalHeight)
@@ -1477,7 +1666,7 @@ index 00000000..ebcbb90b
 +        remaining(deadline);
 +        final DisplayInfo info = info(session);
 +        final WindowManagerInternal wm = LocalServices.getService(WindowManagerInternal.class);
-+        final List<AgentWindow> windows = wm.getAgentDisplayWindows(session.device.logicalId);
++        final List<AgentWindow> windows = wm.getAgentDisplayWindows(session.logicalId);
 +        if (windows.size() > MAX_WINDOWS) throw new IOException("WINDOW_LIMIT");
 +        for (AgentWindow window : windows) {
 +            if (!permittedWindow(session, window)) {
@@ -1501,7 +1690,7 @@ index 00000000..ebcbb90b
 +        try (var input = new ParcelFileDescriptor.AutoCloseInputStream(pipe[0])) {
 +            try (var output = pipe[1]) {
 +                window.client().executeCommand("AGENT_DISPLAY_VIEW_STATE",
-+                        session.device.logicalId + ":" + operation, output);
++                        session.logicalId + ":" + operation, output);
 +            } catch (android.os.RemoteException e) {
 +                return "WINDOW_GONE";
 +            }
@@ -1538,7 +1727,7 @@ index 00000000..ebcbb90b
 +                session.demandId = request;
 +                demandAcquired = true;
 +            }
-+            if (session.suspend) mDms.setAgentDisplaySuspended(session.device, false);
++            if (session.suspend) mDms.setAgentDisplaySuspended((AgentDisplayAdapter.Device) session.device, false);
 +            final long renderRequestedNs = SystemClock.elapsedRealtimeNanos();
 +            for (int attempt = 1; attempt <= 2; attempt++) {
 +                final long attemptNs = SystemClock.elapsedRealtimeNanos();
@@ -1598,7 +1787,7 @@ index 00000000..ebcbb90b
 +                        .put("trigger", event == null ? "PULL" : "PUSH")
 +                        .put("requestReceivedNs", receivedNs).put("producerDequeuedNs", dequeuedNs)
 +                        .put("renderRequestedNs", renderRequestedNs).put("attemptStartNs", attemptNs)
-+                        .put("captureStartNs", captureStart).put("captureEndNs", png.bufferReadyNs)
++                        .put("captureStartNs", captureStart).put("captureBufferId", png.bufferId).put("captureEndNs", png.bufferReadyNs)
 +                        .put("encodingEndNs", png.encodingEndNs)
 +                        .put("validatedNs", SystemClock.elapsedRealtimeNanos())
 +                        .put("interactionRevisionAtSnapshot", revision)
@@ -1637,7 +1826,7 @@ index 00000000..ebcbb90b
 +                if (demandAcquired) {
 +                    try {
 +                        if (!session.closed && session.suspend) {
-+                            mDms.setAgentDisplaySuspended(session.device, true);
++                            mDms.setAgentDisplaySuspended((AgentDisplayAdapter.Device) session.device, true);
 +                        }
 +                    } finally {
 +                        synchronized (session) {
@@ -1684,7 +1873,7 @@ index 00000000..ebcbb90b
 +                error[0] = status;
 +                notified.countDown();
 +            }
-+        });
++        }, remaining(deadline));
 +        try {
 +            try {
 +                ScreenCaptureInternal.captureDisplay(args, listener);
@@ -1722,7 +1911,8 @@ index 00000000..ebcbb90b
 +                        throw new IOException("PNG_ENCODE_FAILED");
 +                    }
 +                    remaining(deadline);
-+                    return new Capture(png.toByteArray(), bufferReady, SystemClock.elapsedRealtimeNanos());
++                    return new Capture(png.toByteArray(), buffer.getHardwareBuffer().getId(),
++                            bufferReady, SystemClock.elapsedRealtimeNanos());
 +                } finally {
 +                    pixels.recycle();
 +                }
@@ -1743,26 +1933,35 @@ index 00000000..ebcbb90b
 +    private void subscribe(Session session, int duration, long resume, FileDescriptor out)
 +            throws Exception {
 +        final long end = deadline(duration * 1000);
++        final long readyHead;
 +        synchronized (session) {
 +            if (session.watching) throw new IOException("SUBSCRIBER_EXISTS");
 +            session.journal.after(resume);
++            readyHead = session.journal.revision();
 +            session.watching = true;
 +        }
 +        try {
 +            long cursor = resume;
 +            write(session, out, new Delivery(new JSONObject().put("protocol", 1).put("type", "READY")
-+                    .put("generation", session.generation).put("resumeFromRevision", resume),
++                    .put("generation", session.generation).put("resumeFromRevision", resume)
++                    .put("headRevision", readyHead),
 +                    new byte[0]));
++            final StructPollfd peer = new StructPollfd();
++            peer.fd = out;
++            final StructPollfd[] peers = {peer};
 +            while (!session.closed && SystemClock.uptimeMillis() < end) {
 +                final Event event;
 +                synchronized (session) {
 +                    List<Event> pending = session.journal.after(cursor);
 +                    while (pending.isEmpty() && !session.closed && SystemClock.uptimeMillis() < end) {
-+                        session.wait(Math.max(1, end - SystemClock.uptimeMillis()));
++                        session.wait(Math.max(1, Math.min(250, end - SystemClock.uptimeMillis())));
++                        Os.poll(peers, 0);
++                        if ((peer.revents & (OsConstants.POLLHUP | OsConstants.POLLERR
++                                | OsConstants.POLLNVAL)) != 0) return;
 +                        pending = session.journal.after(cursor);
 +                    }
 +                    if (session.closed || pending.isEmpty()) return;
-+                    event = pending.getFirst();
++                    event = pending.get(0);
 +                }
 +                Delivery delivery;
 +                try {
@@ -1771,7 +1970,7 @@ index 00000000..ebcbb90b
 +                } catch (Exception e) {
 +                    final JSONObject failure = new JSONObject().put("protocol", 1)
 +                            .put("generation", session.generation)
-+                            .put("displayId", session.device.logicalId)
++                            .put("displayId", session.logicalId)
 +                            .put("trigger", "PUSH").put("freshnessStatus", "FAILED")
 +                            .put("error", e.getMessage());
 +                    attachEvent(failure, event);
@@ -1925,7 +2124,7 @@ index 00000000..ebcbb90b
 +            if (SystemClock.uptimeMillis() >= end || !actionStillAllowed(session, revision)) {
 +                return false;
 +            }
-+            key.setDisplayId(session.device.logicalId);
++            key.setDisplayId(session.logicalId);
 +            if (!InputManagerGlobal.getInstance().injectInputEvent(key,
 +                    InputManager.INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH)) {
 +                return false;
@@ -1935,7 +2134,7 @@ index 00000000..ebcbb90b
 +    }
 +
 +    private static boolean dispatchTouch(Session session, InputAction input, long revision) {
-+        final int display = session.device.logicalId;
++        final int display = session.logicalId;
 +        final long downTime = SystemClock.uptimeMillis();
 +        if (!actionStillAllowed(session, revision)
 +                || !inject(display, downTime, MotionEvent.ACTION_DOWN, input.x, input.y)) {
@@ -2054,7 +2253,7 @@ index 7450dffc..5cd284c1 100644
       * Touch attachment: Display does not receive touch.
       */
 diff --git a/services/core/java/com/android/server/display/DisplayManagerService.java b/services/core/java/com/android/server/display/DisplayManagerService.java
-index ed92dd7e..d457a100 100644
+index ed92dd7e..bdd71260 100644
 --- a/services/core/java/com/android/server/display/DisplayManagerService.java
 +++ b/services/core/java/com/android/server/display/DisplayManagerService.java
 @@ -734,6 +734,9 @@ public final class DisplayManagerService extends SystemService {
@@ -2067,7 +2266,7 @@ index ed92dd7e..d457a100 100644
          // We need to pre-load the persistent data store so it's ready before the default display
          // adapter is up so that we have it's configuration. We could load it lazily, but since
          // we're going to have to read it in eventually we may as well do it here rather than after
-@@ -2360,6 +2363,50 @@ public final class DisplayManagerService extends SystemService {
+@@ -2360,6 +2363,74 @@ public final class DisplayManagerService extends SystemService {
                  displayId, rotation, /* caller= */ "Virtual Display");
      }
  
@@ -2093,11 +2292,35 @@ index ed92dd7e..d457a100 100644
 +        }
 +    }
 +
-+    DisplayInfo getAgentDisplayInfo(AgentDisplayAdapter.Device device) {
++    DisplayInfo getAgentDisplayInfo(DisplayDevice device) {
 +        synchronized (mSyncRoot) {
 +            final LogicalDisplay logical = mLogicalDisplayMapper.getDisplayLocked(device);
 +            return logical == null ? null : new DisplayInfo(logical.getDisplayInfoLocked());
 +        }
++    }
++
++    record AgentControlDevice(DisplayDevice device, int logicalId) {}
++
++    AgentControlDevice createAgentControlDisplay(IVirtualDisplayCallback callback,
++            VirtualDisplayConfig config, String uniqueId) {
++        synchronized (mSyncRoot) {
++            final int id = createVirtualDisplayLocked(callback, null, Process.SHELL_UID,
++                    "com.android.shell", uniqueId, null, null, config.getSurface(), config.getFlags(),
++                    config);
++            final LogicalDisplay logical = mLogicalDisplayMapper.getDisplayLocked(id);
++            if (logical == null) {
++                throw new IllegalStateException("Control VD creation failed");
++            }
++            return new AgentControlDevice(logical.getPrimaryDisplayDeviceLocked(), id);
++        }
++    }
++
++    void releaseAgentControlDisplay(IVirtualDisplayCallback callback) {
++        releaseVirtualDisplayInternal(callback.asBinder());
++    }
++
++    void setAgentControlSurface(IVirtualDisplayCallback callback, Surface surface) {
++        setVirtualDisplaySurfaceInternal(callback.asBinder(), surface);
 +    }
 +
 +    void setAgentDisplaySuspended(AgentDisplayAdapter.Device device, boolean suspended) {
@@ -2118,7 +2341,7 @@ index ed92dd7e..d457a100 100644
      private void registerDefaultDisplayAdapters() {
          // Register default display adapters.
          synchronized (mSyncRoot) {
-@@ -2378,6 +2425,11 @@ public final class DisplayManagerService extends SystemService {
+@@ -2378,6 +2449,11 @@ public final class DisplayManagerService extends SystemService {
              if (mVirtualDisplayAdapter != null) {
                  registerDisplayAdapterLocked(mVirtualDisplayAdapter);
              }
@@ -2130,7 +2353,7 @@ index ed92dd7e..d457a100 100644
          }
      }
  
-@@ -2545,6 +2597,7 @@ public final class DisplayManagerService extends SystemService {
+@@ -2545,6 +2621,7 @@ public final class DisplayManagerService extends SystemService {
          updateViewportPowerStateLocked(display);
  
          final int displayId = display.getDisplayIdLocked();
@@ -2138,7 +2361,7 @@ index ed92dd7e..d457a100 100644
          if (displayId == Display.DEFAULT_DISPLAY) {
              recordTopInsetLocked(display);
          }
-@@ -5557,6 +5610,10 @@ public final class DisplayManagerService extends SystemService {
+@@ -5557,6 +5634,10 @@ public final class DisplayManagerService extends SystemService {
          public void onShellCommand(FileDescriptor in, FileDescriptor out,
                  FileDescriptor err, @NonNull String[] args, ShellCallback callback,
                  @NonNull ResultReceiver resultReceiver) {

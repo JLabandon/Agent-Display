@@ -18,3 +18,13 @@
 ## 复核边界
 
 本机完成了上述源码逐点核对、补丁在固定提交上的前后向应用和 Java 语法解析。Soong 类型检查、SDK API 检查、JNI 和 SF 链接、SELinux/权限实际覆盖、以设备 trace 确认回执顺序，均列入 Linux 阶段。公开 API 的进程级 HWUI 探针运行在未打补丁的 AVD，没有参与 AgentDisplay 的系统绘制控制。
+
+## 修订接入点
+
+| 执行域 | 已核对的调用点 | 运行时待证据 |
+|---|---|---|
+| App 主线程 | View 的交互属性 setter、ViewRootImpl layout 和绘制 gate、IWindowSession 单向结构报告 | 按 display 迁移或重建 renderer 后的覆盖，RT 自有动画与复杂裁剪 |
+| WM / DMS | InputMonitor 更新输入窗口事务之前复制结构，DMS 逻辑配置回调 | 已应用的 InputDispatcher 遮挡和 region 与 WMS 描述的偏差 |
+| SF / JNI | BLAST callback 将 frame 与 SurfaceControl layer ID 关联。ScreenCaptureInternal 传递帧下界，SF 对实际截图快照检查，JNI 等待捕获 fence | JNI/AIDL 联编、目标镜像 BLAST frame 对齐、捕获 fence 与 pixel oracle 的关联 |
+| 测量 | ViewRoot 记录实际 HWUI produced-buffer 回调。SF RenderSurface 记录受控 GPU 虚拟显示成功 queue。捕获代码报告实际快照 frame 与截图 buffer ID | HWC-only 输出、真实 imported bytes、线程 CPU 与分场景 trace |
+| 传输 | Shell Binder 入口验证 caller，复制 fd 后移交 worker。控制与订阅限流。服务不持 WM/DMS 锁等待 PNG 或终端 | 断线、背压、耗尽、user switch 与在途释放的镜像实测 |

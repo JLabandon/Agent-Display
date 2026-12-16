@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+base=${1:?Path to the patched frameworks/base tree}
+jdk=${JAVA_HOME:?Set JAVA_HOME to JDK 17 or newer}
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+"$jdk/bin/javac" -d "$out" \
+    "$base/services/core/java/com/android/server/display/AgentDisplayJournal.java" \
+    "$root/tests/JournalCheck.java"
+"$jdk/bin/java" -cp "$out" com.android.server.display.JournalCheck

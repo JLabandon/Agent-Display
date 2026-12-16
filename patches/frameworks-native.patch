@@ -27,6 +27,22 @@ index e00a2df..b984fa4 100644
 +    long[] agentFrameBounds = {};
  }
  
+diff --git a/services/surfaceflinger/CompositionEngine/src/RenderSurface.cpp b/services/surfaceflinger/CompositionEngine/src/RenderSurface.cpp
+index d6028bf..c46aa4b 100644
+--- a/services/surfaceflinger/CompositionEngine/src/RenderSurface.cpp
++++ b/services/surfaceflinger/CompositionEngine/src/RenderSurface.cpp
+@@ -223,6 +223,11 @@ void RenderSurface::queueBuffer(base::unique_fd readyFence, float hdrSdrRatio) {
+             status_t result = mNativeWindow->queueBuffer(mNativeWindow.get(),
+                                                          mTexture->getBuffer()->getNativeBuffer(),
+                                                          dup(readyFence));
++            if (result == NO_ERROR && mDisplay.isVirtual()
++                && (mDisplay.getName() == "AgentDisplay"
++                    || mDisplay.getName() == "AgentDisplay VD control")) {
++                SFTRACE_FORMAT_INSTANT("AgentDisplay#regularQueue %s", mDisplay.getName().c_str());
++            }
+             if (result != NO_ERROR) {
+                 ALOGE("Error when queueing buffer for display [%s]: %d", mDisplay.getName().c_str(),
+                       result);
 diff --git a/services/surfaceflinger/DisplayDevice.h b/services/surfaceflinger/DisplayDevice.h
 index d25bb6a..ca191b0 100644
 --- a/services/surfaceflinger/DisplayDevice.h
@@ -49,7 +65,7 @@ index d25bb6a..ca191b0 100644
      DisplayId getId() const;
  
 diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
-index c448169..68830b2 100644
+index c448169..0548325 100644
 --- a/services/surfaceflinger/SurfaceFlinger.cpp
 +++ b/services/surfaceflinger/SurfaceFlinger.cpp
 @@ -3067,6 +3067,11 @@ SurfaceFlinger::RefreshArgsPartition SurfaceFlinger::addOutputsToRefreshArgs(
@@ -100,7 +116,7 @@ index c448169..68830b2 100644
                      return base::unexpected<status_t>(layersResult.error());
                  }
                  args.layers = std::move(layersResult.value());
-+                if (!args.agentFrameBounds.empty() && !args.agentCaptureOnly) {
++                if (!args.agentFrameBounds.empty() && !args.guardedVirtualCapture) {
 +                    return base::unexpected<status_t>(PERMISSION_DENIED);
 +                }
 +                for (size_t i = 0; i < args.agentFrameBounds.size(); i += 2) {
@@ -133,12 +149,12 @@ index c448169..68830b2 100644
          args.debugName.append(", ").append(display->getDisplayName());
          args.debugName.append(" (").append(to_string(display->getId())).append(")");
          args.displayIdVariant = display->getDisplayIdVariant();
-+        args.agentCaptureOnly = display->isAgentCaptureOnly();
++        args.guardedVirtualCapture = display->isVirtual();
          return OK;
      }
      ALOGD("Display state not found");
 diff --git a/services/surfaceflinger/SurfaceFlinger.h b/services/surfaceflinger/SurfaceFlinger.h
-index 3fa85ea..d8c740f 100644
+index 3fa85ea..ccb9add 100644
 --- a/services/surfaceflinger/SurfaceFlinger.h
 +++ b/services/surfaceflinger/SurfaceFlinger.h
 @@ -928,6 +928,10 @@ private:
@@ -147,7 +163,7 @@ index 3fa85ea..d8c740f 100644
  
 +        // For guarded screenshots, validate these pairs against the actual snapshot used.
 +        std::vector<int64_t> agentFrameBounds{};
-+        bool agentCaptureOnly{false};
++        bool guardedVirtualCapture{false};
 +
          // If true, the layers in ScreenshotArgs.layers contains a protected layer.
          bool hasProtectedLayer{false};
