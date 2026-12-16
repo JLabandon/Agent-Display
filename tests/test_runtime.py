@@ -34,7 +34,7 @@ class Transport(unittest.TestCase):
             read_frame(io.BytesIO(struct.pack(">II", 2**20, 0)))
 
     def test_reject_earlier_frame_protocols(self):
-        for protocol in (1, 2):
+        for protocol in (1, 2, 3):
             with self.subTest(protocol=protocol):
                 with self.assertRaisesRegex(ValueError, "Unsupported AgentDisplay protocol"):
                     read_frame(io.BytesIO(wire({"protocol": protocol, "type": "READY"})))

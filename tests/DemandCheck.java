@@ -30,8 +30,8 @@ final class DemandCheck {
 
         Fixture(boolean think) {
             if (think) {
-                phase.connect(true);
-                phase.think(1, 0, 0, 0, true);
+                phase.subscribe();
+                phase.think(1, 0, 0, true);
             }
         }
 
@@ -76,7 +76,7 @@ final class DemandCheck {
         final AgentDisplayDemand.Lease fresh;
         synchronized (f.monitor) {
             require(f.demand.activeId() == null);
-            f.phase.finishAct(action, "act", false);
+            f.phase.finishAct(action, "act");
             fresh = f.demand.admit("post", f.phase.pull(4, "act"));
         }
         f.demand.finish(f.monitor, lease, () -> f.backend("stale-cleanup"));
@@ -115,9 +115,9 @@ final class DemandCheck {
         var neighbor = b.demand.admit("neighbor", b.phase.nextPush());
         phaseChanged(() -> a.demand.admit("late", old));
         b.demand.finish(b.monitor, neighbor, () -> b.backend("suspend"));
-        a.phase.finishAct(action, null, false);
+        a.phase.finishAct(action, null);
         require(a.phase.pull(4, null).seq() == 4);
-        a.phase.think(4, 5, 5, 0, true);
+        a.phase.think(4, 5, 5, true);
         b.phase.admitAct(2);
         require(b.phase.nextPush() == null && a.phase.nextPush().seq() == 5);
     }

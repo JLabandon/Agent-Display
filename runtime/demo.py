@@ -25,36 +25,30 @@ def verified(frame):
     return metadata
 
 
-def launch_ready(client, handle, extras, *, allow_unverified=False):
+def launch_ready(client, handle, extras):
     client.launch(handle, COMPONENT, extras)
-    for attempt in range(5):
-        try:
-            frame = client.pull(handle)
-            if not allow_unverified:
-                verified(frame)
-            return frame
-        except RuntimeError:
-            if attempt == 4:
-                raise
-            time.sleep(.15)
+    deadline = time.monotonic() + 3
+    while client.status(handle)["windowCoverage"] != "NATIVE_VIEW":
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Fixture window enrollment did not complete")
+        time.sleep(.1)
+    frame = client.pull(handle)
+    verified(frame)
+    return frame
 
 
 class DeviceTransport:
     def __init__(self, client, handle, output):
         self.client, self.handle, self.output = client, handle, output
 
-    async def watch(self, seconds, phase_seq, after):
-        async with contextlib.aclosing(
-                self.client.watch(self.handle, seconds, after, phase_seq=phase_seq)) as stream:
+    async def watch(self, seconds):
+        async with contextlib.aclosing(self.client.watch(self.handle, seconds)) as stream:
             async for frame in stream:
                 print_json(save_frame(frame, self.output))
                 yield frame
 
-    def think(self, observation, push, covered_after):
-        return self.client.think(self.handle, observation, push=push, covered_after=covered_after)
-
-    def replacement(self, phase_seq, cursor, reason):
-        return self.client.replacement(self.handle, phase_seq, cursor, reason)
+    def think(self, observation, push):
+        return self.client.think(self.handle, observation, push=push)
 
     def observe(self, phase_seq):
         return self.client.observe(self.handle, phase_seq)
@@ -78,12 +72,12 @@ def fixture_events(client, display, run_id=None):
             if int(d) == display and (run_id is None or run == run_id)]
 
 
-def run(client, handle, mode, out, think_seconds, *, allow_unverified=False, late_planner=False):
+def run(client, handle, mode, out, think_seconds, *, late_planner=False, timeout=None):
     run_id = uuid4().hex
     extras = ("--es", "scene", "W1", "--es", "fixture_run", run_id)
     if mode == "phases":
         extras += ("--ez", "input", "true")
-    initial = launch_ready(client, handle, extras, allow_unverified=allow_unverified)
+    initial = launch_ready(client, handle, extras)
     print_json(save_frame(initial, out))
     movement_sent = False
 
@@ -108,10 +102,10 @@ def run(client, handle, mode, out, think_seconds, *, allow_unverified=False, lat
         return await asyncio.to_thread(lambda: target_center(decode(frame[1])))
 
     runtime = Runtime(DeviceTransport(client, handle, out), plan, record,
-                      allow_unverified=allow_unverified, cancel_planner=not late_planner)
+                      cancel_planner=not late_planner)
     result = asyncio.run(runtime.run(initial, subscribe=mode != "loop",
                                      rounds=2 if mode == "phases" else 1,
-                                     timeout=max(25, 5 * think_seconds)))
+                                     timeout=timeout if timeout is not None else max(25, 5 * think_seconds)))
     completed = result if mode == "phases" else [result]
     events = fixture_events(client, handle["displayId"], run_id)
     for action, updated in completed:
@@ -149,17 +143,18 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--think", type=float)
     parser.add_argument("--late-planner", action="store_true")
-    parser.add_argument("--experimental-unverified", action="store_true",
-                        help="Allow known scoped UNVERIFIED images with the server gate off")
+    parser.add_argument("--timeout", type=float, help="Overall Runtime deadline in seconds")
     args = parser.parse_args()
     think = args.think if args.think is not None else 8.0 if args.mode != "loop" else 4.0
     if think <= 0:
         parser.error("--think must be positive")
     client = Client(args.adb, args.serial)
-    handle = client.create(gate=not args.experimental_unverified)
+    if args.timeout is not None and not 0 < args.timeout <= 120:
+        parser.error("--timeout must be in (0, 120]")
+    handle = client.create()
     try:
-        run(client, handle, args.mode, args.out, think, allow_unverified=args.experimental_unverified,
-            late_planner=args.late_planner)
+        run(client, handle, args.mode, args.out, think, late_planner=args.late_planner,
+            timeout=args.timeout)
     finally:
         with contextlib.suppress(RuntimeError, subprocess.TimeoutExpired):
             client.release(handle)

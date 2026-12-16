@@ -59,6 +59,7 @@ class Trial:
     def __init__(self, client, out, options):
         self.client, self.out, self.options = client, out, options
         self.fixture_runs = {}
+        self.subscriptions = {}
         self.evidence_lock = Lock()
 
     @contextmanager
@@ -68,7 +69,12 @@ class Trial:
             print_json(dict(display={k: v for k, v in handle.items() if k != "ownerToken"}))
             yield handle
         finally:
-            self.client.release(handle)
+            try:
+                self.client.release(handle)
+            finally:
+                stream = self.subscriptions.pop(handle["generation"], None)
+                if stream is not None:
+                    stream.close()
 
     def launch(self, display, *, scene="W1", component=COMPONENT, extra=(), slot=0,
                strict=True):
@@ -117,8 +123,8 @@ class Trial:
                 f"Fixture {kind} and image state differ")
         return events[-1]
 
-    def begin(self, display, frame, *, push=False, covered_after=0):
-        return self.client.think(display, frame[0], push=push, covered_after=covered_after)["phaseSeq"]
+    def begin(self, display, frame, *, push=False):
+        return self.client.think(display, frame[0], push=push)["phaseSeq"]
 
     def tap(self, display, frame, *, phase_seq=None):
         before = frame[0]
@@ -136,20 +142,26 @@ class Trial:
         return after
 
     @contextmanager
-    def stream(self, display, frame, seconds=8, *, start_think=True):
-        cursor = frame[0]["interactionRevisionAtSnapshot"]
-        with closing(self.client.subscribe(display, seconds, cursor)) as stream:
-            ready = next(stream)
-            require(ready[0].get("type") == "READY"
-                    and ready[0].get("resumeFromRevision") == cursor, "Invalid Push handshake")
-            if start_think:
-                seq = self.begin(display, frame, push=True)
-                control, image = next(stream)
-                require(not image and control["type"] == "THINK_READY"
-                        and control["phaseSeq"] == seq and control["coveredThroughRevision"] == cursor,
-                        "Invalid THINK coverage")
-                print_json(control)
-            yield stream
+    def stream(self, display, frame):
+        generation = display["generation"]
+        stream = self.subscriptions.get(generation)
+        if stream is None:
+            stream = self.subscriptions[generation] = self.client.subscribe(display, 120)
+            ready, image = next(stream)
+            require(not image and ready.get("type") == "READY", "Invalid Push handshake")
+        seq = self.begin(display, frame, push=True)
+        for control, image in stream:
+            if control["phaseSeq"] < seq:
+                print_json(dict(obsoletePhase=control))
+                continue
+            require(not image and control["type"] == "THINK_READY" and control["phaseSeq"] == seq
+                    and control["baselineRevision"] == frame[0]["interactionRevisionAtSnapshot"],
+                    "Invalid THINK baseline")
+            print_json(control)
+            break
+        else:
+            raise RuntimeError("THINK_READY missing")
+        yield stream
 
     def next_push(self, stream, kinds):
         for frame in stream:
@@ -216,7 +228,7 @@ class Trial:
             tapped = self.tap(display, first)
             md = tapped[0]
             width, height = md["width"], md["height"]
-            with self.stream(display, tapped, seconds=10):
+            with self.stream(display, tapped):
                 seq = self.client.status(display)["phaseSeq"]
                 swipe = self.client.send_input(display, md["observationId"], "swipe",
                                                width / 2, height - 147,
@@ -255,7 +267,7 @@ class Trial:
         with self.display() as display:
             first = self.launch(display, extra=("--ez", "input", "true"))
             md = first[0]
-            with self.stream(display, first, seconds=14):
+            with self.stream(display, first):
                 seq = self.client.status(display)["phaseSeq"]
                 x, height = md["width"] / 2, md["height"]
                 with ThreadPoolExecutor(1) as worker:
@@ -393,7 +405,7 @@ class Trial:
             frame = self.launch(display, scene=self.options.scene)
             for _ in range(self.options.cycles):
                 if self.options.scene == "W3":
-                    frame = self.pull(display)
+                    frame = self.pull(display, after=frame[0].get("afterActionId"))
                 frame = self.tap(display, frame)
             require(self.client.status(display)["activeDemands"] == 0, "Capture demand leaked")
 
@@ -402,7 +414,7 @@ class Trial:
         with self.display() as display:
             if kind == "rotation":
                 first = self.launch(display)
-                with self.stream(display, first, seconds=12) as stream:
+                with self.stream(display, first) as stream:
                     result = self.client.run("shell", "wm", "user-rotation", "-d",
                                              str(display["displayId"]), "lock", "1")
                     print_json(dict(rotationCommand=result.decode()))
@@ -420,7 +432,7 @@ class Trial:
                 extras += ("--ez", "input", "true")
             first = self.launch(display, extra=extras)
             reference = decode(first[1])
-            with self.stream(display, first, seconds=12) as stream:
+            with self.stream(display, first) as stream:
                 self.stimulate(display, kind)
                 pushed = self.next_push(stream, ("WIDGET", "WINDOW"))
                 md, image = pushed
@@ -466,23 +478,28 @@ class Trial:
 
     def f08(self):
         with self.display() as display, self.display() as neighbor:
-            self.launch(neighbor, component=COMPONENTS[1],
-                        extra=("--es", "change", "move", "--ei", "change_ms", "4500"))
+            self.launch(neighbor, component=COMPONENTS[1])
             first = self.launch(display, scene="W2", extra=("--ez", "repeat_notice", "true"))
             original = target_center(decode(first[1]))
-            with self.stream(display, first, seconds=7) as stream:
+            with self.stream(display, first):
                 self.stimulate(display, "bounce")
-                changes = [md for md, _ in stream]
-            require(any(e["kind"] == "same_turn_intermediate" for e in self.events(display)),
-                    "The same-turn fixture mutation did not execute")
-            observed = self.client.observe(display, self.client.status(display)["phaseSeq"])
-            require(observed["phase"] == "OBSERVE", "Observe recovery failed")
-            require(target_center(decode(self.pull(display)[1])) == original,
-                    "The same-turn fixture did not restore the original target")
-            print_json(dict(observedEvents=changes))
-            require(not changes, "Visual changes or another display caused a target event")
-            require(any(e["kind"] == "change_move" for e in self.events(neighbor)),
-                    "Other-display stimulus did not run")
+                self.stimulate(neighbor, "move")
+                bounce = wait_until(lambda: next(
+                    (e for e in self.events(display) if e["kind"] == "same_turn_intermediate"), None),
+                    description="same-turn target mutation")
+                wait_until(lambda: any(e["kind"] == "change_move" for e in self.events(neighbor)),
+                           seconds=7, description="independent neighboring-display stimulus")
+                wait_until(lambda: sum(e["kind"] == "heartbeat" and e["guestNs"] > bounce["guestNs"]
+                                       for e in self.events(display)) >= 5,
+                           description="visual-only progress under THINK")
+                status = self.client.status(display)
+                counts = status["phaseCounters"]
+                print_json(dict(phaseCounters=counts))
+                require(not counts.get("THINK.confirmed") and not counts.get("THINK.pushDemand.THINK"),
+                        "Visual changes or another display caused a target event")
+                self.client.observe(display, status["phaseSeq"])
+                require(target_center(decode(self.pull(display)[1])) == original,
+                        "The same-turn fixture did not restore the original target")
 
     def f09(self):
         with self.display() as display:
@@ -490,7 +507,7 @@ class Trial:
             cursor = first[0]["interactionRevisionAtSnapshot"]
             start = first[0]["captureEndNs"]
             delivered = {}
-            with self.stream(display, first, seconds=12) as stream:
+            with self.stream(display, first) as stream:
                 status = self.client.status(display)
                 reject(lambda: self.client.pull(display, phase_seq=status["phaseSeq"]), "PULL_WRONG_PHASE")
                 require(self.client.status(display)["phaseCounters"].get("OBSERVE.pullDemand.OBSERVE")
@@ -516,7 +533,7 @@ class Trial:
             cursor = first[0]["interactionRevisionAtSnapshot"]
             md = first[0]
             x, height = md["width"] / 2, md["height"]
-            with self.stream(display, first, seconds=15) as stream:
+            with self.stream(display, first) as stream:
                 seq = self.client.status(display)["phaseSeq"]
                 result = self.client.send_input(display, md["observationId"], "swipe",
                                                 x, height - 147, x, height - 294, 1000, phase_seq=seq)
@@ -533,12 +550,12 @@ class Trial:
                 reject(lambda: self.client.journal(display, cursor), "EVENT_HISTORY_OVERFLOW")
                 fresh = self.pull(display, after=result["actionId"])
                 self.ack(display, result, fresh, "swipe_ack")
-                next_seq = self.begin(display, fresh, push=True, covered_after=cursor)
+                next_seq = self.begin(display, fresh, push=True)
                 covered = fresh[0]["interactionRevisionAtSnapshot"]
                 control, image = next(stream)
                 require(not image and control["type"] == "THINK_READY"
                         and control["phaseSeq"] == next_seq
-                        and control["coveredThroughRevision"] == covered,
+                        and control["baselineRevision"] == covered,
                         "Persistent stream did not advance coverage through the long ACT")
                 self.stimulate(display, "move")
                 successor = self.next_push(stream, ("WIDGET",))
@@ -548,49 +565,26 @@ class Trial:
                                 coveredRevision=covered, nextRevision=successor[0]["eventRevision"]))
             require(self.client.status(display)["activeDemands"] == 0, "A demand survived recovery")
 
+        # Keep the stream idle in OBSERVE while the first Pull's unseen successors expire.
+        # Opening THINK must reject that gap independently of any transport backpressure.
         with self.display() as display:
             first = self.launch(display)
-            cursor = first[0]["interactionRevisionAtSnapshot"]
-            def consume(stream):
-                try:
-                    for metadata, _ in stream:
-                        if metadata["eventRevision"] >= cursor + 33:
-                            return "READ_THROUGH", metadata["eventRevision"]
-                except RuntimeError as error:
-                    require(str(error).endswith("EVENT_HISTORY_OVERFLOW"), str(error))
-                    return "SERVICE_OVERFLOW", None
-                raise RuntimeError("Subscription ended without enough revisions or explicit history loss")
-
-            with self.stream(display, first, seconds=65) as stream, ThreadPoolExecutor(1) as worker:
-                seq = self.client.status(display)["phaseSeq"]
-                reader = worker.submit(consume, stream)
+            baseline = first[0]["interactionRevisionAtSnapshot"]
+            with closing(self.client.subscribe(display, 65)) as stream:
+                require(next(stream)[0]["type"] == "READY", "Missing subscription READY")
                 for step in range(1, 34):
-                    if reader.done():
-                        break
                     self.stimulate(display, "move")
-                    wait_until(lambda: self.client.status(display)["interactionRevision"] >= cursor + step,
-                               description=f"THINK overflow commit {step}")
-                mode, consumed = reader.result(timeout=25)
-                print_json(dict(overflowBeforeClosing=self.client.status(display),
-                                readerOutcome=mode, hostConsumedThrough=consumed,
-                                attemptedResumeRevision=cursor))
-            disconnected = time.monotonic()
-            if mode == "READ_THROUGH":
-                wait_until(lambda: not self.client.status(display)["watching"], seconds=1,
-                           description="old subscriber disconnect")
-                cutoff = time.monotonic()
-                ready = self.client.status(display)
-                require(ready["journalExpiredThrough"] > cursor and not ready["stopped"],
-                        "The attempted resume cursor was still present or the reconnect window expired")
-                with closing(self.client.subscribe(display, 1, cursor, phase_seq=seq)) as stream:
-                    reject(lambda: next(stream), "EVENT_HISTORY_OVERFLOW")
-                print_json(dict(resumeFromClosedSeconds=cutoff - disconnected, preResume=ready))
-            closed = self.client.status(display)
-            print_json(dict(overflowAfter=closed))
-            require(closed["deliveryHistory"]["lost"]
-                    and closed["deliveryHistory"]["lastThink"]["closure"] == "EVENT_HISTORY_OVERFLOW",
-                    "Overflow did not terminate the THINK obligation with a loss summary")
-
+                    wait_until(lambda: self.client.status(display)["interactionRevision"] >= baseline + step,
+                               description=f"independent structure commit {step}")
+                before = self.client.status(display)
+                require(before["journalExpiredThrough"] > baseline
+                        and not before["phaseCounters"].get("THINK.pushDemand.THINK"),
+                        "Overflow setup did not expire the Pull baseline")
+                reject(lambda: self.begin(display, first, push=True), "EVENT_HISTORY_OVERFLOW")
+                closed = self.client.status(display)
+                print_json(dict(expiredBeforeThink=before, stopped=closed))
+                require(closed["stopped"] and closed["stopReason"].startswith("EVENT_HISTORY_OVERFLOW"),
+                        "Missing terminal history gap")
     def f10(self):
         for gate in (True, False):
             with self.display(gate=gate) as display:
@@ -627,11 +621,18 @@ class Trial:
     def f11(self):
         with self.display() as display:
             reject(lambda: self.client.status(dict(display, ownerToken=str(uuid4()))), "INVALID_HANDLE")
-            first = self.launch(display)
-            with self.stream(display, first, start_think=False):
-                pass
-            wait_until(lambda: not self.client.status(display)["watching"],
-                       description="disconnected subscriber cleanup")
+            self.launch(display)
+            with closing(self.client.subscribe(display, 8)) as stream:
+                require(next(stream)[0]["type"] == "READY", "Missing subscription READY")
+                with closing(self.client.subscribe(display, 1)) as duplicate:
+                    reject(lambda: next(duplicate), "SUBSCRIBER_EXISTS")
+            status = wait_until(lambda: (state if (state := self.client.status(display))["stopped"]
+                                         and not state["watching"] else None),
+                                description="disconnect terminates the session")
+            require(status["activeDemands"] == 0, "A demand survived disconnect")
+            reject(lambda: self.client.pull(display), "SESSION_STOPPED")
+        with self.display() as display:
+            self.launch(display)
             self.client.run("shell", "am", "force-stop", FIXTURE)
             wait_until(lambda: self.client.status(display)["windowCoverage"] != "NATIVE_VIEW",
                        description="crashed window removal")
@@ -756,8 +757,7 @@ class Trial:
                 watching = 1 - acting
                 d, neighbor = displays[acting], displays[watching]
                 md = frames[acting][0]
-                with self.stream(d, frames[acting], seconds=12), self.stream(neighbor, frames[watching],
-                                                                            seconds=12) as stream:
+                with self.stream(d, frames[acting]), self.stream(neighbor, frames[watching]) as stream:
                     phase = self.client.status(d)["phaseSeq"]
                     x, height = md["width"] / 2, md["height"]
                     before = self.client.status(d)["phaseCounters"].get("THINK.pushDemand.THINK", 0)
@@ -783,9 +783,6 @@ class Trial:
                             "The ACT display produced a new Push or lacked a committed scroll")
                     self.client.observe(neighbor, received[0]["phaseSeq"])
                     frames[watching] = self.pull(neighbor)
-                for display in displays:
-                    wait_until(lambda: not self.client.status(display)["watching"],
-                               description="mixed-phase subscriber cleanup")
 
     def f14(self):
         with self.display() as external:
@@ -843,8 +840,8 @@ def main():
         if props["ro.debuggable"] != "1":
             raise Blocked("ADB target is a stock user image. Patched userdebug Cuttlefish required")
         help_text = client.run("shell", "cmd", "display", "agentdisplay", "help")
-        if b"protocol=3" not in help_text or b"|replacement" not in help_text:
-            raise Blocked("AgentDisplay shell/frame protocol 3 is unavailable on this image")
+        if b"protocol=4" not in help_text:
+            raise Blocked("AgentDisplay shell/frame protocol 4 is unavailable on this image")
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
         prerequisite_error = str(error)
     else:

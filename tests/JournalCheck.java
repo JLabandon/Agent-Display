@@ -15,7 +15,7 @@ public final class JournalCheck {
         long pullRevision = journal.revision();
         journal.record("WINDOW", 30, 40, "THINK", 2);
         journal.record("DISPLAY", 50, 60, "THINK", 2);
-        // Both changes occurred before subscribe READY. A late resubscribe sees the same history.
+        // Both changes occurred after the Pull baseline and precede the first THINK packet.
         require(journal.after(pullRevision).stream().map(AgentDisplayJournal.Event::kind)
                 .toList().equals(List.of("WINDOW", "DISPLAY")));
         require(journal.after(pullRevision).get(0).sourceNs() == 30);
@@ -34,7 +34,7 @@ public final class JournalCheck {
             require("REVISION_IN_FUTURE".equals(expected.getMessage()));
         }
         require(journal.after(4).isEmpty());
-        System.out.println("Journal replay, reconnect, overflow and invalid cursor checks passed");
+        System.out.println("Journal order, baseline coverage, overflow and invalid index checks passed");
 
         var source = new AgentDisplayWindowEpoch(7);
         require(source.stamp() == null);

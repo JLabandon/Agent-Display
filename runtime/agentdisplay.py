@@ -15,7 +15,7 @@ import time
 import uuid
 
 PNG = b"\x89PNG\r\n\x1a\n"
-PROTOCOL = 3
+PROTOCOL = 4
 MAX_META = 64 * 1024
 MAX_PNG = 16 * 1024 * 1024
 COMPONENT = re.compile(r"[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+\Z")
@@ -99,7 +99,7 @@ class Client:
             # Release the newly allocated display even if the patched guest uses an older protocol.
             handle["adbSerial"] = self.serial
             self.release(handle)
-            raise RuntimeError("AgentDisplay shell/frame protocol 3 required")
+            raise RuntimeError("AgentDisplay shell/frame protocol 4 required")
         handle["adbSerial"] = self.serial
         return handle
 
@@ -152,12 +152,9 @@ class Client:
         self.check_target(metadata, handle)
         return metadata
 
-    def think(self, handle, observation, *, push, covered_after=0):
+    def think(self, handle, observation, *, push):
         return self.phase_command(handle, "think", observation["phaseSeq"], observation["observationId"],
-                                  observation["interactionRevisionAtSnapshot"], covered_after, int(push))
-
-    def replacement(self, handle, phase_seq, cursor, reason):
-        return self.phase_command(handle, "replacement", phase_seq, cursor, reason)
+                                  observation["interactionRevisionAtSnapshot"], int(push))
 
     def observe(self, handle, phase_seq):
         return self.phase_command(handle, "observe", phase_seq)
@@ -196,9 +193,9 @@ class Client:
         except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
             raise InputCommandError(action, str(error)) from error
 
-    def subscribe(self, handle, seconds, after=0, *, phase_seq=0):
+    def subscribe(self, handle, seconds):
         import shlex
-        remote = shlex.join(self.arguments("subscribe", handle, seconds, phase_seq, after))
+        remote = shlex.join(self.arguments("subscribe", handle, seconds))
         with tempfile.TemporaryFile() as stderr, subprocess.Popen(
                 self.adb + ["shell", "-T", remote], stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=stderr) as proc:
@@ -221,9 +218,9 @@ class Client:
                         proc.kill()
                         proc.wait()
 
-    async def watch(self, handle, seconds, after, *, phase_seq=0):
+    async def watch(self, handle, seconds):
         import shlex
-        remote = shlex.join(self.arguments("subscribe", handle, seconds, phase_seq, after))
+        remote = shlex.join(self.arguments("subscribe", handle, seconds))
         with tempfile.TemporaryFile() as stderr:
             proc = await asyncio.create_subprocess_exec(
                 *self.adb, "shell", "-T", remote, stdin=asyncio.subprocess.PIPE,
@@ -304,7 +301,6 @@ def main():
     think.add_argument("--observation", required=True, type=Path,
                        help="Observation JSON with observationId, phaseSeq and revision")
     think.add_argument("--push", action="store_true")
-    think.add_argument("--covered-after", type=int, default=0)
     launch = commands.add_parser("launch")
     launch.add_argument("component")
     pull = commands.add_parser("pull")
@@ -328,8 +324,6 @@ def main():
     entry.add_argument("--phase-seq", required=True, type=int)
     subscribe = commands.add_parser("subscribe")
     subscribe.add_argument("--seconds", type=int, default=30)
-    subscribe.add_argument("--after-revision", type=int, default=0)
-    subscribe.add_argument("--phase-seq", type=int, default=0)
     journal = commands.add_parser("journal")
     journal.add_argument("--after-revision", type=int, default=0)
     subscribe.add_argument("--output", type=Path, required=True)
@@ -360,8 +354,7 @@ def main():
         case "pull":
             print_json(save_frame(client.pull(handle, opts.deadline_ms, opts.after), opts.output))
         case "think":
-            print_json(client.think(handle, json.loads(opts.observation.read_text()), push=opts.push,
-                                    covered_after=opts.covered_after))
+            print_json(client.think(handle, json.loads(opts.observation.read_text()), push=opts.push))
         case "observe":
             print_json(client.observe(handle, opts.phase_seq))
         case "stop":
@@ -381,8 +374,7 @@ def main():
         case "journal":
             print_json(client.journal(handle, opts.after_revision))
         case "subscribe":
-            for frame in client.subscribe(handle, opts.seconds, opts.after_revision,
-                                          phase_seq=opts.phase_seq):
+            for frame in client.subscribe(handle, opts.seconds):
                 print_json(save_frame(frame, opts.output))
 
 
