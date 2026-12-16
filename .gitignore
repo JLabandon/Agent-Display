@@ -10,3 +10,12 @@ __pycache__/
 build/*.log
 *.apk.idsig
 *.handle.json
+
+# Local research notes and Chinese documentation
+/README.zh-CN.md
+/ADR/
+/DESIGN.md
+/SOURCE_AUDIT.md
+/AgentDisplay_Prototype_V1_Report.md
+/AgentDisplay_Prototype_V1_Revision_Report.md
+/environment/LINUX_BUILD.md
