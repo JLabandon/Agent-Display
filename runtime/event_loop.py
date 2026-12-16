@@ -159,14 +159,15 @@ class Runtime:
         if not self.ready or revision != self.cursor + 1:
             raise RuntimeError(f"Push event gap from {self.cursor} to {revision}")
         self.cursor = revision
+        self.head = max(self.head, metadata["headRevision"])
         self.log("push_received", phaseSeq=seq, eventRevision=revision,
                  status=metadata["freshnessStatus"], reason=metadata.get("error"),
-                 snapshotRevision=metadata.get("interactionRevisionAtSnapshot"))
+                 snapshotRevision=metadata.get("interactionRevisionAtSnapshot"),
+                 headRevision=self.head)
         if not image:
             reason = metadata.get("error")
             if reason != "SUPERSEDED" or metadata["headRevision"] <= revision:
                 raise RuntimeError(reason or "Push observation failed")
-            self.head = max(self.head, metadata["headRevision"])
             if self.current is None or self.current[0]["interactionRevisionAtSnapshot"] < self.head:
                 self.invalidate()
             return
@@ -177,8 +178,10 @@ class Runtime:
             latest = self.current[0]["interactionRevisionAtSnapshot"] if self.current else -1
             if latest < revision and snapshot >= self.head:
                 raise RuntimeError("Out-of-order Push capture")
+            if self.current is not None and latest < self.head:
+                self.invalidate()
             self.log("obsolete_snapshot", phaseSeq=seq, eventRevision=revision,
-                     captureSequence=metadata["captureSequence"])
+                     captureSequence=metadata["captureSequence"], headRevision=self.head)
         if self.current and snapshot > self.head:
             self.head = snapshot
 
@@ -201,8 +204,16 @@ class Runtime:
             raise RuntimeError("Pull does not match OBSERVE or its action")
         return frame
 
+    async def stop_session(self):
+        try:
+            stopped = await asyncio.to_thread(self.transport.stop)
+            self.log("session_stopped", summary=stopped)
+        except Exception as error:
+            self.log("session_stop_unconfirmed", reason=str(error))
+
     async def run(self, initial, *, subscribe, timeout=25, rounds=1):
         completed = []
+        stop_requested = False
         self.expires = self.clock() + timeout
         try:
             if rounds < 1 or initial[0]["phase"] != "OBSERVE" or not self.accept(initial):
@@ -247,6 +258,9 @@ class Runtime:
                             raise RuntimeError("Post-action observation lacks current evidence")
                         completed.append((value, frame))
                         if len(completed) == rounds:
+                            # Let the guest record the explicit stop while the subscription is open.
+                            stop_requested = True
+                            await self.stop_session()
                             return completed[0] if rounds == 1 else completed
                         await self.start_think(subscribe)
                     elif status == "STALE_OBSERVATION":
@@ -289,8 +303,5 @@ class Runtime:
                 except Exception as error:
                     self.log("input_outcome_unknown_after_stop", reason=str(error),
                              actionId=getattr(error, "action_id", None))
-            try:
-                stopped = await asyncio.to_thread(self.transport.stop)
-                self.log("session_stopped", summary=stopped)
-            except Exception as error:
-                self.log("session_stop_unconfirmed", reason=str(error))
+            if not stop_requested:
+                await self.stop_session()

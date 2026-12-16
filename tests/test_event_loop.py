@@ -14,10 +14,11 @@ def frame(revision, sequence, identifier, **fields):
                 trigger="PULL", **{"phase": "OBSERVE", "phaseSeq": 1, **fields}), b"fixture"
 
 
-def pushed(revision, sequence, identifier, event_revision=None, phase_seq=2):
+def pushed(revision, sequence, identifier, event_revision=None, phase_seq=2, head=None):
     metadata, image = frame(revision, sequence, identifier)
     metadata.update(trigger="PUSH", phase="THINK", phaseSeq=phase_seq,
-                    eventRevision=event_revision or revision)
+                    eventRevision=event_revision or revision,
+                    headRevision=revision if head is None else head)
     return metadata, image
 
 
@@ -43,6 +44,7 @@ class FakeDevice:
         self.received = []
         self.responses = []
         self.watcher_closed = False
+        self.lifecycle = []
         self.subscriptions = 0
         self.thought = []
         self.pulls = []
@@ -61,6 +63,7 @@ class FakeDevice:
                 yield value
         finally:
             self.watcher_closed = True
+            self.lifecycle.append("subscription_closed")
 
     def think(self, metadata, push):
         assert metadata["phaseSeq"] == self.phase_seq
@@ -101,6 +104,7 @@ class FakeDevice:
 
     def stop(self):
         self.stopped = True
+        self.lifecycle.append("stop")
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
@@ -141,6 +145,31 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             item = await asyncio.wait_for(self.logs.get(), 1)
             if item["event"] == event:
                 return item
+
+    async def test_normal_completion_stops_before_closing_subscription(self):
+        await self.start()
+        _, _, decision = await self.next_plan()
+        decision.set_result((1, 1))
+        await self.job
+        self.assertEqual(self.device.lifecycle, ["stop", "subscription_closed"])
+
+    async def test_verified_push_behind_guest_head_never_starts_planner(self):
+        await self.start()
+        _, _, old = await self.next_plan()
+        await self.device.waiting.put(pushed(2, 2, "behind-head", head=3))
+        obsolete = await self.expect("obsolete_snapshot")
+        self.assertEqual(obsolete["headRevision"], 3)
+        old.set_result((1, 1))
+        await self.expect("planner_result_discarded")
+        self.assertTrue(self.futures.empty())
+        self.assertEqual(self.device.received, [])
+
+        await self.device.waiting.put(pushed(3, 3, "at-head"))
+        _, name, latest = await self.next_plan()
+        self.assertEqual(name, "at-head")
+        latest.set_result((3, 3))
+        await self.job
+        self.assertEqual(self.device.received, [(3, 3, "at-head")])
 
     async def test_late_old_result_does_not_issue_input(self):
         await self.start()
