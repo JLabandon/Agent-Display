@@ -1033,10 +1033,10 @@ index 00000000..3404eeef
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayJournal.java b/services/core/java/com/android/server/display/AgentDisplayJournal.java
 new file mode 100644
-index 00000000..4055086e
+index 00000000..fba2b498
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayJournal.java
-@@ -0,0 +1,60 @@
+@@ -0,0 +1,65 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -1060,7 +1060,8 @@ index 00000000..4055086e
 +
 +/** Bounded revision history. The owning session monitor guards all operations. */
 +final class AgentDisplayJournal {
-+    record Event(long revision, long sourceNs, long detectedNs, String kind) {}
++    record Event(long revision, long sourceNs, long detectedNs, String kind,
++            String phase, long phaseSeq) {}
 +
 +    private final int mCapacity;
 +    private final ArrayDeque<Event> mHistory = new ArrayDeque<>();
@@ -1076,8 +1077,8 @@ index 00000000..4055086e
 +        return mRevision;
 +    }
 +
-+    void record(String kind, long sourceNs, long detectedNs) {
-+        mHistory.addLast(new Event(++mRevision, sourceNs, detectedNs, kind));
++    void record(String kind, long sourceNs, long detectedNs, String phase, long phaseSeq) {
++        mHistory.addLast(new Event(++mRevision, sourceNs, detectedNs, kind, phase, phaseSeq));
 +        if (mHistory.size() > mCapacity) {
 +            mExpired = mHistory.removeFirst().revision();
 +        }
@@ -1090,6 +1091,10 @@ index 00000000..4055086e
 +        if (revision > mRevision) {
 +            throw new IllegalArgumentException("REVISION_IN_FUTURE");
 +        }
++        return retainedAfter(revision);
++    }
++
++    List<Event> retainedAfter(long revision) {
 +        final List<Event> events = new ArrayList<>();
 +        for (Event event : mHistory) {
 +            if (event.revision() > revision) events.add(event);
@@ -1097,12 +1102,169 @@ index 00000000..4055086e
 +        return events;
 +    }
 +}
+diff --git a/services/core/java/com/android/server/display/AgentDisplayPhase.java b/services/core/java/com/android/server/display/AgentDisplayPhase.java
+new file mode 100644
+index 00000000..ad3d6bef
+--- /dev/null
++++ b/services/core/java/com/android/server/display/AgentDisplayPhase.java
+@@ -0,0 +1,151 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *      http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++package com.android.server.display;
++
++/** Per-display execution policy. The service calls it under the session monitor. */
++final class AgentDisplayPhase {
++    enum Stage { OBSERVE, THINK, ACT }
++    record Ticket(Stage stage, long seq, boolean push) {}
++
++    private Stage mStage = Stage.OBSERVE;
++    private long mSeq = 1;
++    private long mBaseline;
++    private long mCoveredAfter;
++    private long mOpeningHead;
++    private long mHighestSent;
++    private boolean mPush;
++    private boolean mConnected;
++    private boolean mStopped;
++    private boolean mRecovery;
++    private String mAfterAction;
++
++    Stage stage() { return mStage; }
++    long seq() { return mSeq; }
++    long baseline() { return mBaseline; }
++    long coveredAfter() { return mCoveredAfter; }
++    long openingHead() { return mOpeningHead; }
++    long highestSent() { return mHighestSent; }
++    boolean stopped() { return mStopped; }
++    boolean recovery() { return mRecovery; }
++    boolean pushConfigured() { return mPush; }
++    boolean connected() { return mConnected; }
++    String afterAction() { return mAfterAction; }
++
++    void connect(boolean connected) { mConnected = connected; }
++
++    void expect(long seq) {
++        if (mStopped) throw new IllegalStateException("SESSION_STOPPED");
++        if (seq != mSeq) throw new IllegalStateException("PHASE_CHANGED");
++    }
++
++    Ticket pull(long seq, String afterAction) {
++        expect(seq);
++        require(mStage == Stage.OBSERVE, "PULL_WRONG_PHASE");
++        require(java.util.Objects.equals(mAfterAction, afterAction), "AFTER_ACTION_REQUIRED");
++        return new Ticket(mStage, mSeq, false);
++    }
++
++    void think(long seq, long baseline, long head, long coveredAfter, boolean push) {
++        expect(seq);
++        require(mStage == Stage.OBSERVE && !mRecovery, "THINK_WRONG_PHASE");
++        require(!push || mConnected, "PUSH_SUBSCRIBER_REQUIRED");
++        require(push || baseline == head, "THINK_BASELINE_STALE");
++        require(coveredAfter >= 0 && coveredAfter <= baseline, "INVALID_PHASE_COVERAGE");
++        mBaseline = baseline;
++        mCoveredAfter = coveredAfter;
++        mOpeningHead = head;
++        mHighestSent = baseline;
++        mPush = push;
++        mAfterAction = null;
++        mStage = Stage.THINK;
++        mSeq++;
++    }
++
++    boolean pushAllowed() {
++        return mStage == Stage.THINK && mConnected && mPush && !mStopped;
++    }
++
++    Ticket nextPush() {
++        return pushAllowed() ? new Ticket(mStage, mSeq, true) : null;
++    }
++
++    long resume(long sequence, long cursor) {
++        if (sequence != mSeq) return mBaseline;
++        require(cursor >= mBaseline && cursor <= mHighestSent, "INVALID_PHASE_CURSOR");
++        return cursor;
++    }
++
++    void sent(Ticket ticket, long revision) {
++        if (current(ticket)) mHighestSent = Math.max(mHighestSent, revision);
++    }
++
++    void checkAct(long seq) {
++        expect(seq);
++        require(mStage == Stage.THINK, "ACT_WRONG_PHASE");
++        require(!mPush || mConnected, "PUSH_DISCONNECTED");
++    }
++
++    static boolean stale(long sourceRevision, long revision) {
++        return sourceRevision != revision;
++    }
++
++    boolean inputCurrent(Ticket ticket, long checkedRevision, long revision, boolean gate,
++            boolean first) {
++        return current(ticket) && (!first || !gate || !stale(checkedRevision, revision));
++    }
++
++    Ticket admitAct(long seq) {
++        checkAct(seq);
++        mStage = Stage.ACT;
++        return new Ticket(mStage, ++mSeq, false);
++    }
++
++    void finishAct(Ticket ticket, String action, boolean uncertain) {
++        if (!current(ticket)) return;
++        mStage = Stage.OBSERVE;
++        mPush = false;
++        mAfterAction = action;
++        mRecovery = uncertain;
++        mSeq++;
++    }
++
++    void observe(long seq) {
++        expect(seq);
++        require(mStage == Stage.THINK, "OBSERVE_WRONG_PHASE");
++        mStage = Stage.OBSERVE;
++        mPush = false;
++        mSeq++;
++    }
++
++    void stop() {
++        if (!mStopped) mSeq++;
++        mStopped = true;
++        mPush = false;
++    }
++
++    boolean current(Ticket ticket) {
++        return !mStopped && ticket.seq() == mSeq && ticket.stage() == mStage
++                && (!ticket.push() || pushAllowed());
++    }
++
++    void check(Ticket ticket) {
++        require(current(ticket), "PHASE_CHANGED");
++    }
++
++    private static void require(boolean condition, String error) {
++        if (!condition) throw new IllegalStateException(error);
++    }
++}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayService.java b/services/core/java/com/android/server/display/AgentDisplayService.java
 new file mode 100644
-index 00000000..90e944a5
+index 00000000..1273cfd8
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayService.java
-@@ -0,0 +1,1426 @@
+@@ -0,0 +1,1653 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -1194,6 +1356,8 @@ index 00000000..90e944a5
 +    private static final int MAX_WINDOWS = 16;
 +    private static final int HISTORY = 32;
 +    private static final int LEASE_MS = 300_000;
++    private static final int RECONNECT_MS = 3000;
++    private static final int PROTOCOL = 2;
 +    private static final int DEFAULT_DEADLINE_MS = 2000;
 +    private static final int MAX_PNG_BYTES = 16 * 1024 * 1024;
 +
@@ -1241,6 +1405,11 @@ index 00000000..90e944a5
 +        final boolean suspend;
 +        final ReentrantLock producer = new ReentrantLock(true);
 +        final AgentDisplayJournal journal = new AgentDisplayJournal(HISTORY);
++        final AgentDisplayPhase phase = new AgentDisplayPhase();
++        final Map<String, Long> phaseCounts = new java.util.LinkedHashMap<>();
++        String baselineObservation;
++        long disconnectedAt;
++        boolean pullReserved;
 +        final Map<IBinder, AgentDisplayWindowEpoch> widgets = new HashMap<>();
 +        List<AgentWindow> windows = List.of();
 +        String config;
@@ -1250,7 +1419,6 @@ index 00000000..90e944a5
 +        long watchRequests;
 +        final Map<String, ObservationRef> observations = new java.util.LinkedHashMap<>();
 +        final Map<String, Boolean> actions = new java.util.LinkedHashMap<>();
-+        boolean dispatching;
 +        volatile boolean closed;
 +        long expires = SystemClock.uptimeMillis() + LEASE_MS;
 +        boolean watching;
@@ -1280,7 +1448,7 @@ index 00000000..90e944a5
 +    private record Snapshot(String config, List<AgentWindow> windows, boolean supported,
 +            DisplayInfo info, Map<IBinder, WindowVersion> versions) {}
 +
-+    private record ObservationRef(long revision, boolean verified) {}
++    private record ObservationRef(long revision, boolean verified, long phaseSeq) {}
 +
 +    private record Sample(Snapshot snapshot, long revision) {}
 +
@@ -1314,7 +1482,10 @@ index 00000000..90e944a5
 +
 +    private static void record(Session session, String kind, long sourceNs) {
 +        final long detected = SystemClock.elapsedRealtimeNanos();
-+        session.journal.record(kind, Math.max(0, Math.min(sourceNs, detected)), detected);
++        session.journal.record(kind, Math.max(0, Math.min(sourceNs, detected)), detected,
++                session.phase.stage().name(), session.phase.seq());
++        phaseEvidence(session, "confirmed", null);
++        if (!session.phase.pushAllowed()) phaseEvidence(session, "pushSuppressed", null);
 +        session.notifyAll();
 +        Trace.instant(Trace.TRACE_TAG_WINDOW_MANAGER, "AgentDisplay#interactionChanged");
 +    }
@@ -1477,7 +1648,7 @@ index 00000000..90e944a5
 +
 +                        @Override
 +                        public void onHelp() {
-+                            getOutPrintWriter().println("create|status|pull|subscribe|act|journal|release");
++                            getOutPrintWriter().println("create|status|pull|think|observe|stop|subscribe|act|journal|release");
 +                        }
 +                    }.exec(binder, descriptors[0].getFileDescriptor(),
 +                            descriptors[1].getFileDescriptor(), descriptors[2].getFileDescriptor(),
@@ -1572,28 +1743,68 @@ index 00000000..90e944a5
 +                case "pull" -> {
 +                    final String request = identifier(shell.getNextArgRequired());
 +                    final int budget = integer(shell, 250, 5000);
++                    final long phaseSeq = Long.parseLong(shell.getNextArgRequired());
 +                    final long elapsedMs = TimeUnit.NANOSECONDS.toMillis(
 +                            SystemClock.elapsedRealtimeNanos() - receivedNs);
 +                    final long deadline = deadline(budget) - elapsedMs;
 +                    final String after = shell.getNextArg();
-+                    if (after != null) {
-+                        rejectTrailing(shell);
++                    rejectTrailing(shell);
++                    final AgentDisplayPhase.Ticket ticket;
++                    synchronized (session) {
++                        ticket = session.phase.pull(phaseSeq, after);
++                        if (session.pullReserved) throw new IOException("PULL_BUSY");
++                        session.pullReserved = true;
++                    }
++                    try {
++                        final Delivery result = produce(session, ticket, request, null, deadline, after,
++                                receivedNs, null);
++                        markDelivery(session, ticket, result, shell.getOutFileDescriptor());
++                    } finally {
 +                        synchronized (session) {
-+                            if (!Boolean.TRUE.equals(session.actions.get(after))) {
-+                                throw new IllegalStateException("UNKNOWN_ACTION");
-+                            }
++                            session.pullReserved = false;
 +                        }
 +                    }
-+                    final Delivery result = produce(session, request, null, deadline, after,
-+                            receivedNs);
-+                    write(session, shell.getOutFileDescriptor(), result);
++                }
++                case "think" -> {
++                    final long seq = Long.parseLong(shell.getNextArgRequired());
++                    final String source = identifier(shell.getNextArgRequired());
++                    final long revision = Long.parseLong(shell.getNextArgRequired());
++                    final long coveredAfter = Long.parseLong(shell.getNextArgRequired());
++                    final boolean push = integer(shell, 0, 1) == 1;
++                    rejectTrailing(shell);
++                    shell.getOutPrintWriter().println(beginThink(session, seq, source, revision, coveredAfter, push));
++                }
++                case "observe" -> {
++                    final long seq = Long.parseLong(shell.getNextArgRequired());
++                    rejectTrailing(shell);
++                    final JSONObject observed;
++                    synchronized (session) {
++                        session.phase.expect(seq);
++                        finishThinkEvents(session, "OBSERVE_REQUESTED");
++                        session.phase.observe(seq);
++                        session.notifyAll();
++                        observed = phaseFields(session, sessionFields(session));
++                    }
++                    shell.getOutPrintWriter().println(observed);
++                }
++                case "stop" -> {
++                    rejectTrailing(shell);
++                    final JSONObject stopped;
++                    synchronized (session) {
++                        finishThinkEvents(session, "SESSION_STOPPED");
++                        session.phase.stop();
++                        session.notifyAll();
++                        stopped = phaseFields(session, sessionFields(session));
++                    }
++                    shell.getOutPrintWriter().println(stopped);
 +                }
 +                case "subscribe" -> {
 +                    final int duration = integer(shell, 1, 120);
++                    final long seq = Long.parseLong(shell.getNextArgRequired());
 +                    final long resume = Long.parseLong(shell.getNextArgRequired());
 +                    rejectTrailing(shell);
-+                    if (resume < 0) throw new IllegalArgumentException("INVALID_REVISION");
-+                    subscribe(session, duration, resume, shell.getOutFileDescriptor());
++                    if (seq < 0 || resume < 0) throw new IllegalArgumentException("INVALID_REVISION");
++                    subscribe(session, duration, seq, resume, shell.getOutFileDescriptor());
 +                }
 +                case "journal" -> {
 +                    final long after = Long.parseLong(shell.getNextArgRequired());
@@ -1611,11 +1822,12 @@ index 00000000..90e944a5
 +                    shell.getOutPrintWriter().println(entries);
 +                }
 +                case "act" -> {
++                    final long seq = Long.parseLong(shell.getNextArgRequired());
 +                    final String action = identifier(shell.getNextArgRequired());
 +                    final String source = shell.getNextArgRequired();
 +                    final InputAction input = readAction(shell);
 +                    rejectTrailing(shell);
-+                    shell.getOutPrintWriter().println(act(session, action, source, input));
++                    shell.getOutPrintWriter().println(act(session, seq, action, source, input));
 +                }
 +                default -> throw new IllegalArgumentException("UNKNOWN_COMMAND");
 +            }
@@ -1748,6 +1960,8 @@ index 00000000..90e944a5
 +            mTracked.remove(session.logicalId, session);
 +        }
 +        synchronized (session) {
++            finishThinkEvents(session, "DISPLAY_CLOSED");
++            session.phase.stop();
 +            session.notifyAll();
 +        }
 +        if (session.control == null) {
@@ -1777,6 +1991,8 @@ index 00000000..90e944a5
 +        final JSONObject result = displayFields(session, info);
 +        synchronized (session) {
 +            final boolean suspended = (info.flags & Display.FLAG_AGENT_RENDER_SUSPENDED) != 0;
++            phaseFields(session, result);
++            result.put("phaseCounters", new JSONObject(session.phaseCounts));
 +            result.put("renderPolicy", info.state != Display.STATE_ON ? "DISPLAY_NOT_ON"
 +                    : session.demandId != null ? "DEMAND_ACTIVE"
 +                    : !session.suspend ? "ALWAYS_DRAW" : suspended ? "IDLE_POLICY" : "SUSPENDING");
@@ -1804,12 +2020,81 @@ index 00000000..90e944a5
 +    }
 +
 +    private static JSONObject displayFields(Session session, DisplayInfo info) throws Exception {
-+        return new JSONObject().put("protocol", 1).put("displayId", session.logicalId)
-+                .put("generation", session.generation).put("userId", session.user)
++        return sessionFields(session).put("userId", session.user)
 +                .put("captureLocator", session.device.getUniqueId())
 +                .put("width", info.logicalWidth).put("height", info.logicalHeight)
 +                .put("density", info.logicalDensityDpi).put("rotation", info.rotation)
 +                .put("coordinateTransform", "DISPLAY_LOGICAL_PIXELS");
++    }
++
++    private static JSONObject sessionFields(Session session) throws Exception {
++        return new JSONObject().put("protocol", PROTOCOL).put("displayId", session.logicalId)
++                .put("generation", session.generation);
++    }
++
++    private static JSONObject phaseFields(Session session, JSONObject result) throws Exception {
++        return result.put("phase", session.phase.stage().name()).put("phaseSeq", session.phase.seq())
++                .put("stopped", session.phase.stopped()).put("recoveryOnly", session.phase.recovery())
++                .put("requiredAfterActionId", session.phase.afterAction())
++                .put("guestNs", SystemClock.elapsedRealtimeNanos());
++    }
++
++    private static void phaseEvidence(Session session, String event, AgentDisplayPhase.Ticket ticket) {
++        final String execution = session.phase.stage().name();
++        final String key = ticket == null ? execution + "." + event
++                : ticket.stage().name() + "." + event + "." + execution;
++        session.phaseCounts.merge(key, 1L, Long::sum);
++        if (Trace.isTagEnabled(Trace.TRACE_TAG_WINDOW_MANAGER)) {
++            Trace.instant(Trace.TRACE_TAG_WINDOW_MANAGER, "AgentDisplay#phase d=" + session.logicalId
++                    + " s=" + session.phase.seq() + " r=" + session.journal.revision() + " " + key);
++        }
++    }
++
++    private static JSONObject thinkFields(Session session, JSONObject data, long cursor)
++            throws Exception {
++        return phaseFields(session, data)
++                .put("observationId", session.baselineObservation)
++                .put("baselineRevision", session.phase.baseline())
++                .put("coveredAfterRevision", session.phase.coveredAfter())
++                .put("coveredThroughRevision", session.phase.baseline())
++                .put("resumeFromRevision", cursor)
++                .put("headRevision", session.phase.openingHead());
++    }
++
++    private JSONObject beginThink(Session session, long seq, String source, long revision,
++            long coveredAfter, boolean push)
++            throws Exception {
++        synchronized (session) {
++            session.phase.expect(seq);
++            if (session.sourceOverflow) throw new IOException("SOURCE_OVERFLOW");
++            final ObservationRef baseline = session.observations.get(source);
++            if (baseline == null || baseline.phaseSeq != seq || baseline.revision != revision
++                    || (session.gate && !baseline.verified)) {
++                throw new IOException("INVALID_THINK_BASELINE");
++            }
++            if (push) session.journal.after(revision);
++            session.phase.think(seq, revision, session.journal.revision(), coveredAfter, push);
++            session.baselineObservation = source;
++            phaseEvidence(session, "started", null);
++            session.notifyAll();
++            return thinkFields(session, sessionFields(session), revision);
++        }
++    }
++
++    private static void finishThinkEvents(Session session, String outcome) {
++        if (!session.phase.pushConfigured() || session.phase.stage() != AgentDisplayPhase.Stage.THINK) {
++            return;
++        }
++        for (Event event : session.journal.retainedAfter(session.phase.baseline())) {
++            if (!session.outcomes.containsKey(event.revision())) {
++                recordOutcome(session, event.revision(), outcome);
++            }
++        }
++    }
++
++    private static void checkPhase(Session session, AgentDisplayPhase.Ticket ticket) throws IOException {
++        if (session.closed) throw new IOException("DISPLAY_CLOSED");
++        if (!session.phase.current(ticket)) throw new IOException("PHASE_CHANGED");
 +    }
 +
 +    private static boolean supported(Session session) {
@@ -1913,8 +2198,12 @@ index 00000000..90e944a5
 +        }
 +    }
 +
-+    private Delivery produce(Session session, String request, Event event, long deadline,
-+            String afterAction, long receivedNs) throws Exception {
++    private Delivery produce(Session session, AgentDisplayPhase.Ticket ticket, String request,
++            Event event, long deadline, String afterAction, long receivedNs, FileDescriptor peer)
++            throws Exception {
++        synchronized (session) {
++            checkPhase(session, ticket);
++        }
 +        if (!session.producer.tryLock(remaining(deadline), TimeUnit.MILLISECONDS)) {
 +            throw new IOException("PRODUCER_BUSY");
 +        }
@@ -1922,14 +2211,24 @@ index 00000000..90e944a5
 +        boolean demandAcquired = false;
 +        Trace.traceBegin(Trace.TRACE_TAG_WINDOW_MANAGER, "AgentDisplay#observation");
 +        try {
-+            final Sample first = sample(session, deadline);
 +            synchronized (session) {
-+                if (session.closed) throw new IOException("DISPLAY_CLOSED");
++                checkPhase(session, ticket);
++            }
++            if (peer != null && disconnected(peer)) throw new IOException("PUSH_DISCONNECTED");
++            final Sample first = sample(session, deadline);
++            if (peer != null && disconnected(peer)) throw new IOException("PUSH_DISCONNECTED");
++            synchronized (session) {
++                checkPhase(session, ticket);
 +                if (event != null && event.revision() < session.journal.revision()) {
 +                    throw new IOException("SUPERSEDED");
 +                }
 +                session.demandId = request;
 +                demandAcquired = true;
++                phaseEvidence(session, ticket.push() ? "pushDemand" : "pullDemand", ticket);
++            }
++            synchronized (session) {
++                checkPhase(session, ticket);
++                if (session.suspend) phaseEvidence(session, "wakeRequested", ticket);
 +            }
 +            if (session.suspend) mDms.setAgentDisplaySuspended((AgentDisplayAdapter.Device) session.device, false);
 +            final long renderRequestedNs = SystemClock.elapsedRealtimeNanos();
@@ -1950,6 +2249,9 @@ index 00000000..90e944a5
 +                final List<Long> bounds = new ArrayList<>();
 +                boolean windowCommitEvidence = true;
 +                for (AgentWindow window : before.windows) {
++                    synchronized (session) {
++                        checkPhase(session, ticket);
++                    }
 +                    final long frameRequestNs = SystemClock.elapsedRealtimeNanos();
 +                    final WindowVersion expected = before.versions.get(windowKey(window));
 +                    final String result = query(window, session, "frame", expected.stamp.epoch(), deadline);
@@ -1979,7 +2281,7 @@ index 00000000..90e944a5
 +                final long captureStart = SystemClock.elapsedRealtimeNanos();
 +                final Capture png;
 +                try {
-+                    png = capture(session, before.info, minima, deadline);
++                    png = capture(session, ticket, before.info, minima, deadline);
 +                } catch (IOException e) {
 +                    attemptRecord.put("outcome", e.getMessage()).put("endNs", SystemClock.elapsedRealtimeNanos());
 +                    if (attempt == 1 && checkFrames && e.getMessage() != null
@@ -2008,6 +2310,7 @@ index 00000000..90e944a5
 +                final JSONObject metadata = displayFields(session, after.info)
 +                        .put("observationId", observationId).put("requestId", request)
 +                        .put("demandId", request)
++                        .put("phase", ticket.stage().name()).put("phaseSeq", ticket.seq())
 +                        .put("trigger", event == null ? "PULL" : "PUSH")
 +                        .put("requestReceivedNs", receivedNs).put("producerDequeuedNs", dequeuedNs)
 +                        .put("renderRequestedNs", renderRequestedNs).put("attemptStartNs", attemptNs)
@@ -2026,7 +2329,7 @@ index 00000000..90e944a5
 +                        .put("freshnessStatus", verified ? "VERIFIED" : "UNVERIFIED");
 +                attachEvent(metadata, event);
 +                synchronized (session) {
-+                    if (session.closed) throw new IOException("DISPLAY_CLOSED");
++                    checkPhase(session, ticket);
 +                    if (session.journal.revision() != revision || last.revision != revision) {
 +                        attemptRecord.put("outcome", "UNSTABLE")
 +                                .put("endNs", SystemClock.elapsedRealtimeNanos());
@@ -2038,7 +2341,7 @@ index 00000000..90e944a5
 +                    metadata.put("captureSequence", ++session.nextCaptureSequence);
 +                    session.freshness = verified ? "VERIFIED" : "UNVERIFIED";
 +                    session.lastError = verified ? "" : "CAPTURE_FRAME_OR_WIDGET_COVERAGE_REQUIRED";
-+                    session.observations.put(observationId, new ObservationRef(revision, verified));
++                    session.observations.put(observationId, new ObservationRef(revision, verified, ticket.seq()));
 +                    if (session.observations.size() > HISTORY) {
 +                        session.observations.remove(session.observations.keySet().iterator().next());
 +                    }
@@ -2049,6 +2352,7 @@ index 00000000..90e944a5
 +        } catch (Exception e) {
 +            synchronized (session) {
 +                session.lastError = e.getMessage();
++                phaseEvidence(session, demandAcquired ? "producerFailed" : "producerNotAdmitted", ticket);
 +            }
 +            throw e;
 +        } finally {
@@ -2061,7 +2365,8 @@ index 00000000..90e944a5
 +                        }
 +                    } finally {
 +                        synchronized (session) {
-+                            session.demandId = null;
++                            if (request.equals(session.demandId)) session.demandId = null;
++                            if (!session.phase.current(ticket)) phaseEvidence(session, "residual", ticket);
 +                        }
 +                    }
 +                }
@@ -2076,11 +2381,13 @@ index 00000000..90e944a5
 +            metadata.put("triggerEventId", "revision-" + event.revision())
 +                    .put("eventRevision", event.revision()).put("sourceNs", event.sourceNs())
 +                    .put("detectedNs", event.detectedNs())
++                    .put("sourcePhase", event.phase()).put("sourcePhaseSeq", event.phaseSeq())
 +                    .put("changedKinds", new JSONArray(List.of(event.kind())));
 +        }
 +    }
 +
-+    private Capture capture(Session session, DisplayInfo info, long[] minima, long deadline)
++    private Capture capture(Session session, AgentDisplayPhase.Ticket ticket, DisplayInfo info,
++            long[] minima, long deadline)
 +            throws Exception {
 +        final CountDownLatch notified = new CountDownLatch(1);
 +        final Object captureLock = new Object();
@@ -2107,6 +2414,10 @@ index 00000000..90e944a5
 +        }, remaining(deadline));
 +        try {
 +            try {
++                synchronized (session) {
++                    checkPhase(session, ticket);
++                    phaseEvidence(session, "captureRequested", ticket);
++                }
 +                ScreenCaptureInternal.captureDisplay(args, listener);
 +                if (!notified.await(remaining(deadline), TimeUnit.MILLISECONDS)) {
 +                    throw new IOException("CAPTURE_TIMEOUT");
@@ -2122,6 +2433,10 @@ index 00000000..90e944a5
 +            if (error[0] != 0 || buffer == null || buffer.containsSecureLayers()) {
 +                throw new IOException("CAPTURE_FAILED_" + error[0]);
 +            }
++            synchronized (session) {
++                phaseEvidence(session, "captured", ticket);
++                checkPhase(session, ticket);
++            }
 +            final Bitmap hardware = buffer.asBitmap();
 +            if (hardware == null) {
 +                throw new IOException("BUFFER_UNREADABLE");
@@ -2136,10 +2451,17 @@ index 00000000..90e944a5
 +                    throw new IOException("PIXEL_COPY_FAILED");
 +                }
 +                try {
++                    synchronized (session) {
++                        checkPhase(session, ticket);
++                    }
 +                    final var png = new ByteArrayOutputStream();
 +                    if (!pixels.compress(Bitmap.CompressFormat.PNG, 100, png)
 +                            || png.size() > MAX_PNG_BYTES) {
 +                        throw new IOException("PNG_ENCODE_FAILED");
++                    }
++                    synchronized (session) {
++                        phaseEvidence(session, "encoded", ticket);
++                        checkPhase(session, ticket);
 +                    }
 +                    remaining(deadline);
 +                    return new Capture(png.toByteArray(), buffer.getHardwareBuffer().getId(),
@@ -2161,66 +2483,122 @@ index 00000000..90e944a5
 +        }
 +    }
 +
-+    private void subscribe(Session session, int duration, long resume, FileDescriptor out)
-+            throws Exception {
++    private static void markDelivery(Session session, AgentDisplayPhase.Ticket ticket,
++            Delivery delivery, FileDescriptor out) throws Exception {
++        synchronized (session) {
++            checkPhase(session, ticket);
++            phaseEvidence(session, "writeStarted", ticket);
++            if (ticket.push()) session.phase.sent(ticket, delivery.metadata.getLong("eventRevision"));
++        }
++        // Finish an admitted packet even if the phase changes during a bounded write.
++        write(session, out, delivery);
++        synchronized (session) {
++            phaseEvidence(session, delivery.image.length == 0 ? "failureDelivered" : "delivered", ticket);
++        }
++    }
++
++    private static boolean disconnected(FileDescriptor descriptor) throws Exception {
++        final StructPollfd peer = new StructPollfd();
++        peer.fd = descriptor;
++        Os.poll(new StructPollfd[] {peer}, 0);
++        return (peer.revents & (OsConstants.POLLHUP | OsConstants.POLLERR | OsConstants.POLLNVAL)) != 0;
++    }
++
++    private void subscribe(Session session, int duration, long resumePhase, long resume,
++            FileDescriptor out) throws Exception {
 +        final long end = deadline(duration * 1000);
-+        final long readyHead;
++        final JSONObject ready;
 +        synchronized (session) {
 +            if (session.watching) throw new IOException("SUBSCRIBER_EXISTS");
-+            session.journal.after(resume);
-+            readyHead = session.journal.revision();
++            if (session.phase.stopped()) throw new IOException("SESSION_STOPPED");
++            if (session.phase.pushConfigured() && session.phase.stage() == AgentDisplayPhase.Stage.THINK) {
++                session.journal.after(session.phase.resume(resumePhase, resume));
++            }
++            ready = phaseFields(session, sessionFields(session)).put("type", "READY")
++                    .put("resumeFromRevision", resume).put("resumePhaseSeq", resumePhase);
 +            session.watching = true;
++            session.phase.connect(true);
++            session.disconnectedAt = 0;
++            session.notifyAll();
 +        }
 +        try {
++            write(session, out, new Delivery(ready, new byte[0]));
++            long activeSeq = 0;
 +            long cursor = resume;
-+            write(session, out, new Delivery(new JSONObject().put("protocol", 1).put("type", "READY")
-+                    .put("generation", session.generation).put("resumeFromRevision", resume)
-+                    .put("headRevision", readyHead),
-+                    new byte[0]));
-+            final StructPollfd peer = new StructPollfd();
-+            peer.fd = out;
-+            final StructPollfd[] peers = {peer};
 +            while (!session.closed && SystemClock.uptimeMillis() < end) {
++                final AgentDisplayPhase.Ticket ticket;
++                final JSONObject control;
 +                final Event event;
++                if (disconnected(out)) return;
 +                synchronized (session) {
-+                    List<Event> pending = session.journal.after(cursor);
-+                    while (pending.isEmpty() && !session.closed && SystemClock.uptimeMillis() < end) {
-+                        session.wait(Math.max(1, Math.min(250, end - SystemClock.uptimeMillis())));
-+                        Os.poll(peers, 0);
-+                        if ((peer.revents & (OsConstants.POLLHUP | OsConstants.POLLERR
-+                                | OsConstants.POLLNVAL)) != 0) return;
-+                        pending = session.journal.after(cursor);
++                    if (session.phase.stopped()) return;
++                    ticket = session.phase.nextPush();
++                    if (ticket != null && ticket.seq() != activeSeq) {
++                        cursor = session.phase.resume(resumePhase, resume);
++                        activeSeq = ticket.seq();
++                        control = thinkFields(session, sessionFields(session), cursor)
++                                .put("type", "THINK_READY")
++                                .put("headRevision", session.journal.revision());
++                        event = null;
++                    } else {
++                        control = null;
++                        final List<Event> pending = ticket == null ? List.of() : session.journal.after(cursor);
++                        event = pending.isEmpty() ? null : pending.get(0);
 +                    }
-+                    if (session.closed || pending.isEmpty()) return;
-+                    event = pending.get(0);
++                    if (control == null && event == null) {
++                        session.wait(Math.max(1, Math.min(250, end - SystemClock.uptimeMillis())));
++                        continue;
++                    }
++                }
++                if (control != null) {
++                    write(session, out, new Delivery(control, new byte[0]));
++                    continue;
 +                }
 +                Delivery delivery;
 +                try {
-+                    delivery = produce(session, "push-" + event.revision(), event,
-+                            Math.min(end, deadline(DEFAULT_DEADLINE_MS)), null, event.detectedNs());
++                    delivery = produce(session, ticket, "push-" + event.revision(), event,
++                            Math.min(end, deadline(DEFAULT_DEADLINE_MS)), null, event.detectedNs(), out);
 +                } catch (Exception e) {
-+                    final JSONObject failure = new JSONObject().put("protocol", 1)
-+                            .put("generation", session.generation)
-+                            .put("displayId", session.logicalId)
-+                            .put("trigger", "PUSH").put("freshnessStatus", "FAILED")
-+                            .put("error", e.getMessage());
++                    final JSONObject failure = sessionFields(session).put("phase", ticket.stage().name())
++                            .put("phaseSeq", ticket.seq()).put("trigger", "PUSH")
++                            .put("freshnessStatus", "FAILED").put("error", e.getMessage());
 +                    attachEvent(failure, event);
 +                    delivery = new Delivery(failure, new byte[0]);
 +                }
 +                try {
-+                    write(session, out, delivery);
++                    markDelivery(session, ticket, delivery, out);
 +                    recordOutcome(session, event.revision(), delivery.image.length == 0
 +                            ? delivery.metadata.optString("error", "FAILED") : "DELIVERED");
 +                } catch (Exception e) {
++                    if ("PHASE_CHANGED".equals(e.getMessage())) {
++                        recordOutcome(session, event.revision(), "PHASE_SUPERSEDED");
++                        continue;
++                    }
 +                    recordOutcome(session, event.revision(), "TRANSPORT_FAILED");
 +                    throw e;
 +                }
 +                cursor = event.revision();
 +            }
 +        } finally {
++            final long disconnectedAt;
 +            synchronized (session) {
 +                session.watching = false;
++                session.phase.connect(false);
++                disconnectedAt = SystemClock.uptimeMillis();
++                session.disconnectedAt = disconnectedAt;
++                session.notifyAll();
 +            }
++            BackgroundThread.getHandler().postDelayed(() -> {
++                synchronized (session) {
++                    if (session.disconnectedAt == disconnectedAt
++                            && session.phase.stage() == AgentDisplayPhase.Stage.THINK
++                            && session.phase.pushConfigured()) {
++                        finishThinkEvents(session, "RECONNECT_TIMEOUT");
++                        session.phase.stop();
++                        session.notifyAll();
++                    }
++                }
++            }, RECONNECT_MS);
 +        }
 +    }
 +
@@ -2268,7 +2646,7 @@ index 00000000..90e944a5
 +                && x >= 0 && y >= 0 && x < info.logicalWidth && y < info.logicalHeight;
 +    }
 +
-+    private JSONObject act(Session session, String actionId, String source, InputAction input)
++    private JSONObject act(Session session, long seq, String actionId, String source, InputAction input)
 +            throws Exception {
 +        final long start = SystemClock.elapsedRealtimeNanos();
 +        final DisplayInfo displayInfo = info(session);
@@ -2280,27 +2658,8 @@ index 00000000..90e944a5
 +            throw new IllegalArgumentException("ACTION_OUTSIDE_DISPLAY");
 +        }
 +        synchronized (session) {
-+            if (session.closed || session.actions.containsKey(actionId)) {
-+                throw new IllegalStateException("DISPLAY_CLOSED_OR_DUPLICATE_ACTION");
-+            }
-+            if (session.dispatching) throw new IOException("INPUT_BUSY");
-+            session.dispatching = true;
-+            session.actions.put(actionId, false);
-+            if (session.actions.size() > HISTORY) {
-+                session.actions.remove(session.actions.keySet().iterator().next());
-+            }
++            session.phase.checkAct(seq);
 +        }
-+        try {
-+            return dispatchAction(session, actionId, source, result, input);
-+        } finally {
-+            synchronized (session) {
-+                session.dispatching = false;
-+            }
-+        }
-+    }
-+
-+    private JSONObject dispatchAction(Session session, String actionId, String source,
-+            JSONObject result, InputAction input) throws Exception {
 +        final Sample current = sample(session, deadline(DEFAULT_DEADLINE_MS));
 +        if (input.keys == null && (!inBounds(current.snapshot.info, input.x, input.y)
 +                || !inBounds(current.snapshot.info, input.endX, input.endY))) {
@@ -2308,18 +2667,24 @@ index 00000000..90e944a5
 +        }
 +        final long checkedNs;
 +        final long checkedRevision;
++        final AgentDisplayPhase.Ticket ticket;
 +        synchronized (session) {
++            session.phase.checkAct(seq);
++            if (session.actions.containsKey(actionId)) throw new IOException("DUPLICATE_ACTION");
++            phaseFields(session, result);
 +            checkedNs = SystemClock.elapsedRealtimeNanos();
 +            checkedRevision = session.journal.revision();
 +            final ObservationRef observation = session.observations.get(source);
-+            final boolean stale = observation == null || observation.revision != checkedRevision;
++            final boolean stale = observation == null
++                    || AgentDisplayPhase.stale(observation.revision, checkedRevision);
 +            result.put("knownStale", stale).put("interactionRevisionAtGate", checkedRevision)
 +                    .put("gateCheckedNs", checkedNs).put("gateEnabled", session.gate);
 +            if (session.closed || session.sourceOverflow
 +                    || current.revision != checkedRevision) {
 +                return result.put("dispatchStatus", "ACTION_CONFIG_CHANGED");
 +            }
-+            if (observation == null) {
++            if (observation == null || (observation.phaseSeq != seq
++                    && !source.equals(session.baselineObservation))) {
 +                return result.put("dispatchStatus", "UNKNOWN_OBSERVATION");
 +            }
 +            if (session.gate && stale) {
@@ -2328,23 +2693,41 @@ index 00000000..90e944a5
 +            if (session.gate && (!observation.verified || !current.snapshot.supported)) {
 +                return result.put("dispatchStatus", "UNVERIFIED_OBSERVATION");
 +            }
++            if (session.phase.pushConfigured()) session.journal.after(session.phase.highestSent());
++            finishThinkEvents(session, "ACT_ADMITTED");
++            ticket = session.phase.admitAct(seq);
++            session.actions.put(actionId, false);
++            if (session.actions.size() > HISTORY) {
++                session.actions.remove(session.actions.keySet().iterator().next());
++            }
++            phaseEvidence(session, "actionAdmitted", ticket);
++            session.notifyAll();
 +        }
-+        final long dispatchNs = SystemClock.elapsedRealtimeNanos();
-+        result.put("dispatchNs", dispatchNs).put("gateToDispatchNs", dispatchNs - checkedNs);
++        result.put("decisionPhaseSeq", seq).put("actionPhaseSeq", ticket.seq());
 +        final String acceptedConfig = current.snapshot.config;
 +        final InputProgress progress = new InputProgress();
 +        try {
 +            if (input.keys == null) {
-+                dispatchTouch(session, input, checkedRevision, acceptedConfig, progress);
++                dispatchTouch(session, ticket, input, checkedRevision, acceptedConfig, progress);
 +            } else {
-+                dispatchText(session, input.keys, checkedRevision, acceptedConfig, progress);
++                dispatchText(session, ticket, input.keys, checkedRevision, acceptedConfig, progress);
 +            }
 +        } catch (RuntimeException e) {
 +            result.put("inputError", e.getClass().getSimpleName());
++        } finally {
++            synchronized (session) {
++                if (progress.finished) session.actions.put(actionId, true);
++                session.phase.finishAct(ticket, progress.attempted == 0 ? null : actionId,
++                        progress.attempted > 0 && !progress.finished);
++                phaseEvidence(session, progress.status(), ticket);
++                session.notifyAll();
++                phaseFields(session, result);
++                result.put("inFlightRevisionChanged", checkedRevision != session.journal.revision());
++            }
 +        }
-+        synchronized (session) {
-+            if (progress.finished) session.actions.put(actionId, true);
-+            result.put("inFlightRevisionChanged", checkedRevision != session.journal.revision());
++        if (progress.attempted > 0) {
++            result.put("dispatchNs", progress.dispatchNs)
++                    .put("gateToDispatchNs", progress.dispatchNs - checkedNs);
 +        }
 +        return result.put("dispatchStatus", progress.status())
 +                .put("inputEventsAttempted", progress.attempted)
@@ -2356,7 +2739,12 @@ index 00000000..90e944a5
 +
 +    private static final class InputProgress {
 +        int attempted;
++        long dispatchNs;
 +        int confirmed;
++
++        void attempt() {
++            if (attempted++ == 0) dispatchNs = SystemClock.elapsedRealtimeNanos();
++        }
 +        int cleanupAttempted;
 +        int cleanupConfirmed;
 +        boolean finished;
@@ -2368,14 +2756,15 @@ index 00000000..90e944a5
 +        }
 +    }
 +
-+    private static boolean inputAllowed(Session session, long revision, String acceptedConfig,
-+            boolean admission) {
++    private static boolean inputAllowed(Session session, AgentDisplayPhase.Ticket ticket,
++            long revision, String acceptedConfig, boolean admission) {
 +        if (ActivityManager.getCurrentUser() != session.user) return false;
 +        synchronized (session) {
 +            return !session.closed && !session.sourceOverflow
 +                    && acceptedConfig.equals(session.config)
 +                    && session.windows.stream().allMatch(window -> permittedWindow(session, window))
-+                    && (!admission || !session.gate || revision == session.journal.revision());
++                    && session.phase.inputCurrent(ticket, revision, session.journal.revision(),
++                            session.gate, admission);
 +        }
 +    }
 +
@@ -2385,18 +2774,18 @@ index 00000000..90e944a5
 +                InputManager.INJECT_INPUT_EVENT_MODE_WAIT_FOR_FINISH);
 +    }
 +
-+    private static void dispatchText(Session session, KeyEvent[] keys, long revision,
++    private static void dispatchText(Session session, AgentDisplayPhase.Ticket ticket, KeyEvent[] keys, long revision,
 +            String acceptedConfig, InputProgress progress) {
 +        final long end = deadline(2500);
 +        final Map<Integer, KeyEvent> pressed = new java.util.LinkedHashMap<>();
 +        try {
 +            for (KeyEvent key : keys) {
 +                if (SystemClock.uptimeMillis() >= end
-+                        || !inputAllowed(session, revision, acceptedConfig, progress.attempted == 0)) {
++                        || !inputAllowed(session, ticket, revision, acceptedConfig, progress.attempted == 0)) {
 +                    return;
 +                }
 +                if (key.getAction() == KeyEvent.ACTION_DOWN) pressed.put(key.getKeyCode(), key);
-+                progress.attempted++;
++                progress.attempt();
 +                if (!injectKey(session, key)) return;
 +                progress.confirmed++;
 +                if (key.getAction() == KeyEvent.ACTION_UP) pressed.remove(key.getKeyCode());
@@ -2416,15 +2805,15 @@ index 00000000..90e944a5
 +        }
 +    }
 +
-+    private static void dispatchTouch(Session session, InputAction input, long revision,
++    private static void dispatchTouch(Session session, AgentDisplayPhase.Ticket ticket, InputAction input, long revision,
 +            String acceptedConfig, InputProgress progress) {
 +        final int display = session.logicalId;
 +        final long downTime = SystemClock.uptimeMillis();
-+        if (!inputAllowed(session, revision, acceptedConfig, true)) return;
++        if (!inputAllowed(session, ticket, revision, acceptedConfig, true)) return;
 +        float x = input.x;
 +        float y = input.y;
 +        try {
-+            progress.attempted++;
++            progress.attempt();
 +            if (!inject(display, downTime, MotionEvent.ACTION_DOWN, x, y)) return;
 +            progress.confirmed++;
 +            final int steps = input.durationMs / 33;
@@ -2432,16 +2821,16 @@ index 00000000..90e944a5
 +                final float fraction = (float) step / (steps + 1);
 +                SystemClock.sleep(Math.max(0, downTime + Math.round(input.durationMs * fraction)
 +                        - SystemClock.uptimeMillis()));
-+                if (!inputAllowed(session, revision, acceptedConfig, false)) return;
++                if (!inputAllowed(session, ticket, revision, acceptedConfig, false)) return;
 +                x = input.x + (input.endX - input.x) * fraction;
 +                y = input.y + (input.endY - input.y) * fraction;
-+                progress.attempted++;
++                progress.attempt();
 +                if (!inject(display, downTime, MotionEvent.ACTION_MOVE, x, y)) return;
 +                progress.confirmed++;
 +            }
 +            SystemClock.sleep(Math.max(0, downTime + input.durationMs - SystemClock.uptimeMillis()));
-+            if (!inputAllowed(session, revision, acceptedConfig, false)) return;
-+            progress.attempted++;
++            if (!inputAllowed(session, ticket, revision, acceptedConfig, false)) return;
++            progress.attempt();
 +            progress.finished = inject(display, downTime, MotionEvent.ACTION_UP, input.endX, input.endY);
 +            if (progress.finished) progress.confirmed++;
 +        } finally {

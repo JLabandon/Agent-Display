@@ -9,5 +9,7 @@ trap 'rm -rf "$out"' EXIT
 "$jdk/bin/javac" -d "$out" \
     "$base/services/core/java/com/android/server/display/AgentDisplayJournal.java" \
     "$base/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java" \
-    "$root/tests/JournalCheck.java"
+    "$base/services/core/java/com/android/server/display/AgentDisplayPhase.java" \
+    "$root/tests/JournalCheck.java" "$root/tests/PhaseCheck.java"
 "$jdk/bin/java" -cp "$out" com.android.server.display.JournalCheck
+"$jdk/bin/java" -cp "$out" com.android.server.display.PhaseCheck

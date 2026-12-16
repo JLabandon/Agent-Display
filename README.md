@@ -75,6 +75,23 @@ adb -s "$DEVICE_SERIAL" shell getprop sys.boot_completed | tee "$BUILD_RECORD/pa
 adb -s "$DEVICE_SERIAL" shell cmd display agentdisplay help
 ```
 
+## Execution phases
+
+Android continues to manage application, window, and process lifecycle. The display session owns the execution phase and its monotonic `phaseSeq`. Render suspension is driven by a valid screenshot demand and existing Android requirements for startup and synchronization.
+
+| Entry | Required state | Success | Rejection or interruption |
+| --- | --- | --- | --- |
+| `pull` | OBSERVE and the matching phase sequence | Keeps OBSERVE and returns the captured revision. A post-action Pull supplies its action ID. | No new demand for a disallowed phase. A failed capture stays in OBSERVE. |
+| `think` | OBSERVE with an accepted Pull from that phase | Opens THINK at the Pull's actual revision. A Push session reconciles newer revisions before planning. | An invalid baseline stays in OBSERVE. Pull-only mode can refresh a stale baseline once. |
+| `subscribe` | Live session with no existing subscriber | Keeps one connection across rounds. `THINK_READY` identifies the phase, Pull-covered range, and effective resume cursor. | A disconnect pauses Push. Reconnect within three seconds using the same phase and last consumed cursor. A missed THINK history is an explicit error. |
+| `act` | THINK and a valid decision source | After the structure barrier and gate, enters ACT for one input sequence and returns to OBSERVE. | A stale decision stays in THINK. An admitted action that aborts before dispatch returns to OBSERVE. Partial or unknown delivery permits only recovery observation before stopping or rebuilding. |
+| `observe` | THINK and the matching phase sequence | Returns to OBSERVE for an explicit recovery Pull. | A wrong-phase call leaves the session unchanged and sends no input. |
+| `stop` / `release` | Authenticated session | Stops new work. Release also destroys the display. | A packet already being written can finish; the Runtime ignores its obsolete phase sequence. |
+
+New Push demand is eligible only in THINK with a connected subscriber. Pull is eligible only in OBSERVE. Changes in OBSERVE and ACT still advance the journal. When a Pull covers revisions that rotated out of the journal during ACT, the next THINK advertises the covered interval and continues after the snapshot revision. Outstanding THINK revisions and source overflow have separate failure paths. The runtime's planner epoch identifies a planning future; the service's phase sequence identifies work on the display.
+
+This checkout uses shell and frame protocol 2. Upgrade the host client and guest image together. A diagnostic Pull alone (including the final Pull of a demo) leaves the session in OBSERVE. A lost subscription or session stop can strand work already in SurfaceFlinger, encoding, or transport. The producer checks the phase at admission, capture, and publication, and records work that completes in a different phase.
+
 ## Run device checks
 
 Set `ANDROID_SDK_ROOT` to an SDK with Android Platform 36 and Build Tools 36.0.0, `JAVA_HOME` to JDK 17 or newer, and `TRACE_PROCESSOR` to the Perfetto CLI with CSV query support. From the AgentDisplay checkout:
@@ -84,12 +101,17 @@ bash fixtures/hwui/build.sh
 adb -s "$DEVICE_SERIAL" install --no-incremental -r build/out/hwui/probe.apk
 python3 runtime/demo.py --serial "$DEVICE_SERIAL" --mode loop --out build/out/loop
 python3 runtime/demo.py --serial "$DEVICE_SERIAL" --mode push --late-planner --out build/out/push
+python3 runtime/demo.py --serial "$DEVICE_SERIAL" --mode phases --late-planner --out build/out/phases
 python3 tests/acceptance.py --serial "$DEVICE_SERIAL" --trace-processor "$TRACE_PROCESSOR" \
   --out build/out/acceptance-smoke
 bash tests/acceptance-matrix.sh "$DEVICE_SERIAL" build/out/acceptance-matrix "$TRACE_PROCESSOR"
 ```
 
-Each attempt preserves its own event records and available PNGs and traces. Use a new output directory for each batch. The matrix varies the workload scene, change stimulus, and number of concurrent displays. The offline runtime completes one input action and its correlated post-action Pull. It settles or records the outcome of submitted input on shutdown and stops with a terminal error when a replacement observation cannot be obtained.
+Each attempt preserves its own event records and available PNGs and traces. Use a new output directory for each batch. The matrix varies the workload scene, change stimulus, and number of concurrent displays. The `loop` and `push` demos complete one action and its correlated post-action Pull. The `phases` demo keeps the subscription open across two rounds, moves the target while the first planner is active, and checks a click followed by a real list swipe. Fixture events and screenshot state codes provide independent acknowledgment. The final Pull ends the run without another THINK.
+
+F03 checks swipe, text, and popup input. F09 checks covered ACT history and explicit THINK overflow. F10 exercises the stale-input gate and two-round demo. F13 checks simultaneous displays in different phases. F09 also verifies that the default phase policy rejects concurrent Pull during THINK.
+
+For a later device comparison, run the same workload, seed, input sequence, and planner timings with an explicitly selected continuous-Push research control. That control would share the gate, journal monitoring, and observation producer, with only Push eligibility changed. It is pending. The Revision 2 commit describes the previous continuous-subscription behavior and can help construct the control; its raw results are historical. Compare phase counters, actual trace events, acknowledged input, and post-action Pull latency within matched runs.
 
 ## Observation and input evidence
 
@@ -97,11 +119,13 @@ A stable ViewRoot snapshot at a draw or handler boundary can advance a window's 
 
 New input is admitted against the observed revision. Once submitted, a motion or key sequence can continue across widget changes. Closing the display or changing its configuration or permitted window scope can end input early. Dispatch completion, partial input, unknown outcomes, and fixture acknowledgment are recorded independently.
 
+Status exposes per-display phase counters for confirmed changes, suppressed triggers, admissions, capture, encoding, and delivery. Producer counters include both the admitted stage and the stage at the measured operation. Guest timestamps accompany device records and host timestamps accompany runtime records. Actual produced buffers and output use the Perfetto markers.
+
 F05 counts normal HWUI-produced buffers keyed by logical display, layer, producer, and frame. It compares idle and observation intervals, regular GPU queues, and actual task ACK/Pull counts after trace bounds and loss checks. HWC-only output is unavailable from these markers.
 
 ## Verification status
 
-On macOS arm64, both patches passed forward and reverse application against the pinned source trees. The Python host suite and Java journal and window-epoch checks passed. The Android fixture built and ran on the stock AVD, including a scroll and an independently acknowledged click at a stale coordinate. The stock AVD reported `BLOCKED` at the patched-image preflight for F01–F14. A complete Soong build, patched boot, and all patched-device acceptance remain pending.
+On macOS arm64, both patches passed forward and reverse application against the pinned source trees. The Python host suite and the Java execution-phase, journal, and window-epoch checks passed. The Android fixture built and ran on the stock AVD, using ordinary virtual displays to verify target movement, click, and scroll acknowledgments. The stock AVD reported `BLOCKED` at the patched-image preflight for F01–F14. A complete Soong build, patched boot, and all patched-device acceptance remain pending.
 
 ```bash
 python3 -m unittest discover -s tests -p 'test_*.py'

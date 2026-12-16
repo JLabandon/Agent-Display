@@ -28,7 +28,7 @@ def run_case(client, case, out, think):
     released = False
     try:
         print(json.dumps({key: value for key, value in handle.items() if key != "ownerToken"}))
-        if case in {"loop", "push"}:
+        if case in {"loop", "push", "phases"}:
             run(client, handle, case, out, think)
         elif case == "authorization":
             forged = {**handle, "ownerToken": str(uuid4())}
@@ -63,7 +63,8 @@ def run_case(client, case, out, think):
                 second_obs = verified(client.pull(second))
                 if first_obs["displayId"] == second_obs["displayId"]:
                     raise RuntimeError("Logical ID collision")
-                denied = client.act(second, 360, 640, first_obs["observationId"])
+                seq = client.think(second, second_obs, push=False)["phaseSeq"]
+                denied = client.act(second, 360, 640, first_obs["observationId"], phase_seq=seq)
                 if denied["dispatchStatus"] != "UNKNOWN_OBSERVATION":
                     raise RuntimeError("Cross-display source was accepted")
                 print(json.dumps(denied))

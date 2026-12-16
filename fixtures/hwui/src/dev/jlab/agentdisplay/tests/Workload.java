@@ -234,6 +234,20 @@ public class Workload extends Activity {
     private void addInputFixture() {
         ScrollView scrolling = new ScrollView(this) {
             private int origin;
+            private boolean churnStarted;
+
+            @Override public boolean onInterceptTouchEvent(MotionEvent motion) {
+                if (motion.getActionMasked() == MotionEvent.ACTION_DOWN && !churnStarted) {
+                    int count = Math.min(40, getIntent().getIntExtra("act_churn", 0));
+                    if (count > 0) {
+                        churnStarted = true;
+                        for (int i = 1; i <= count; i++) {
+                            handler.postDelayed(() -> change("move"), 20L * i);
+                        }
+                    }
+                }
+                return super.onInterceptTouchEvent(motion);
+            }
 
             @Override public boolean onTouchEvent(MotionEvent motion) {
                 int action = motion.getActionMasked();

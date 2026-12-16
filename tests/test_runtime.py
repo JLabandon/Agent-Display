@@ -8,11 +8,11 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime"))
-from agentdisplay import Client, PNG, read_frame, write_handle
+from agentdisplay import Client, PNG, PROTOCOL, read_frame, write_handle
 
 
 def wire(metadata, image=b""):
-    body = json.dumps({"protocol": 1, **metadata}).encode()
+    body = json.dumps({"protocol": PROTOCOL, **metadata}).encode()
     return struct.pack(">II", len(body), len(image)) + body + image
 
 
@@ -32,6 +32,10 @@ class Transport(unittest.TestCase):
             read_frame(io.BytesIO(wire({"type": "READY"})[:-1]))
         with self.assertRaises(ValueError):
             read_frame(io.BytesIO(struct.pack(">II", 2**20, 0)))
+
+    def test_reject_revision2_frames(self):
+        with self.assertRaisesRegex(ValueError, "Unsupported AgentDisplay protocol"):
+            read_frame(io.BytesIO(wire({"protocol": 1, "type": "READY"})))
 
     def test_reject_wrong_dimensions(self):
         image = PNG + b"\0\0\0\rIHDR" + struct.pack(">II", 1, 1)

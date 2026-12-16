@@ -117,10 +117,15 @@ class Trial:
                 f"Fixture {kind} and image state differ")
         return events[-1]
 
-    def tap(self, display, frame):
+    def begin(self, display, frame, *, push=False, covered_after=0):
+        return self.client.think(display, frame[0], push=push, covered_after=covered_after)["phaseSeq"]
+
+    def tap(self, display, frame, *, phase_seq=None):
         before = frame[0]
+        if phase_seq is None:
+            phase_seq = before["phaseSeq"] if before["phase"] == "THINK" else self.begin(display, frame)
         result = self.client.act(display, *target_center(decode(frame[1])),
-                                 before["observationId"])
+                                 before["observationId"], phase_seq=phase_seq)
         print_json(result)
         require(result["dispatchStatus"] == "INPUT_FINISHED", "Tap rejected")
         after = self.pull(display, after=result["actionId"])
@@ -131,12 +136,19 @@ class Trial:
         return after
 
     @contextmanager
-    def stream(self, display, frame, seconds=8):
+    def stream(self, display, frame, seconds=8, *, start_think=True):
         cursor = frame[0]["interactionRevisionAtSnapshot"]
         with closing(self.client.subscribe(display, seconds, cursor)) as stream:
             ready = next(stream)
             require(ready[0].get("type") == "READY"
                     and ready[0].get("resumeFromRevision") == cursor, "Invalid Push handshake")
+            if start_think:
+                seq = self.begin(display, frame, push=True)
+                control, image = next(stream)
+                require(not image and control["type"] == "THINK_READY"
+                        and control["phaseSeq"] == seq and control["coveredThroughRevision"] == cursor,
+                        "Invalid THINK coverage")
+                print_json(control)
             yield stream
 
     def next_push(self, stream, kinds):
@@ -204,29 +216,73 @@ class Trial:
             tapped = self.tap(display, first)
             md = tapped[0]
             width, height = md["width"], md["height"]
-            swipe = self.client.send_input(display, md["observationId"], "swipe",
-                                           width / 2, height - 147,
-                                           width / 2, height - 294, 520)
+            with self.stream(display, tapped, seconds=10):
+                seq = self.client.status(display)["phaseSeq"]
+                swipe = self.client.send_input(display, md["observationId"], "swipe",
+                                               width / 2, height - 147,
+                                               width / 2, height - 294, 520, phase_seq=seq)
+                require(swipe["dispatchStatus"] == "INPUT_FINISHED", "Swipe was interrupted")
+                after_swipe = self.pull(display, after=swipe["actionId"])
+                counters = self.client.status(display)["phaseCounters"]
+                require(counters.get("ACT.confirmed", 0) > 0
+                        and not any(".pushDemand.ACT" in key or ".pushDemand.OBSERVE" in key
+                                    for key in counters), "ACT suppression counters failed")
+                print_json(dict(actChangeCount=counters["ACT.confirmed"],
+                                postActionRevision=after_swipe[0]["interactionRevisionAtSnapshot"],
+                                phaseCounters=counters))
             print_json(swipe)
             require(swipe["dispatchStatus"] == "INPUT_FINISHED"
                     and swipe["inputEventsConfirmed"] >= 4
                     and swipe["inFlightRevisionChanged"], "Swipe did not survive a structure change")
-            after_swipe = self.pull(display, after=swipe["actionId"])
             ack = self.ack(display, swipe, after_swipe, "swipe_ack")
             offsets = [e["value"] for e in self.events(display) if e["kind"] == "scroll_offset"
                        and swipe["dispatchNs"] <= e["guestNs"] <= ack["guestNs"]]
             require(len(set(offsets)) >= 2 and offsets[-1] == ack["value"] > 0,
                     "Swipe did not produce several scroll positions before UP")
-            focus = self.client.act(display, width / 2, height - 55, after_swipe[0]["observationId"])
+            focus = self.client.act(display, width / 2, height - 55, after_swipe[0]["observationId"],
+                                    phase_seq=self.begin(display, after_swipe))
             require(focus["dispatchStatus"] == "INPUT_FINISHED", "Editor focus rejected")
             focused = self.pull(display, after=focus["actionId"])
-            action = self.client.send_input(display, focused[0]["observationId"], "text", "ad7")
+            action = self.client.send_input(display, focused[0]["observationId"], "text", "ad7",
+                                            phase_seq=self.begin(display, focused))
             print_json(action)
             require(action["dispatchStatus"] == "INPUT_FINISHED"
                     and action["inputEventsConfirmed"] >= 6, "Text key sequence was incomplete")
             result = self.pull(display, after=action["actionId"])
             require(self.ack(display, action, result, "text_ack")["value"] == 3,
                     "Editor did not receive complete text")
+
+        with self.display() as display:
+            first = self.launch(display, extra=("--ez", "input", "true"))
+            md = first[0]
+            with self.stream(display, first, seconds=14):
+                seq = self.client.status(display)["phaseSeq"]
+                x, height = md["width"] / 2, md["height"]
+                with ThreadPoolExecutor(1) as worker:
+                    job = worker.submit(self.client.send_input, display, md["observationId"], "swipe",
+                                        x, height - 147, x, height - 294, 1000, phase_seq=seq)
+                    wait_until(lambda: not job.done() and any(
+                        event["kind"] == "scroll_offset" for event in self.events(display)),
+                        description="real scroll before popup")
+                    self.stimulate(display, "popup")
+                    wait_until(lambda: any(event["kind"] == "change_popup" for event in self.events(display)),
+                               description="popup during the gesture")
+                    outcome = job.result(timeout=8)
+                require(outcome["dispatchStatus"] == "INPUT_FINISHED"
+                        and outcome["inputEventsConfirmed"] >= 4,
+                        "Popup or scroll interrupted admitted Android input")
+                try:
+                    observed = self.pull(display, after=outcome["actionId"], strict=False)
+                    print_json(dict(popupObserve=observed[0]["freshnessStatus"],
+                                    revision=observed[0]["interactionRevisionAtSnapshot"]))
+                except RuntimeError as error:
+                    require(any(code in str(error) for code in ("STRUCTURE_UPDATE_PENDING",
+                            "UNSTABLE", "CAPTURE_FAILED", "DEADLINE_EXCEEDED")), str(error))
+                    print_json(dict(popupObserve="FAILED", reason=str(error)))
+                counters = self.client.status(display)["phaseCounters"]
+                require(counters.get("ACT.confirmed", 0) > 0
+                        and not any(".pushDemand.ACT" in key or ".pushDemand.OBSERVE" in key
+                                    for key in counters), "Popup path acquired a prohibited demand")
 
     def f04(self):
         for mode, refresh in (("B0", 0), ("B1", 1), ("B2", 0), ("Agent", None)):
@@ -279,10 +335,11 @@ class Trial:
                     time.sleep(2)
                     frame = self.pull(display)
                     for _ in range(self.options.cycles):
+                        seq = self.begin(display, frame)
                         start = frame[0]["encodingEndNs"]
                         time.sleep(self.options.think)
                         action = self.client.act(display, *target_center(decode(frame[1])),
-                                                 frame[0]["observationId"])
+                                                 frame[0]["observationId"], phase_seq=seq)
                         print_json(dict(mode=mode, action=action))
                         require(action["dispatchStatus"] == "INPUT_FINISHED",
                                 "F05 task input was not completed")
@@ -418,6 +475,8 @@ class Trial:
                 changes = [md for md, _ in stream]
             require(any(e["kind"] == "same_turn_intermediate" for e in self.events(display)),
                     "The same-turn fixture mutation did not execute")
+            observed = self.client.observe(display, self.client.status(display)["phaseSeq"])
+            require(observed["phase"] == "OBSERVE", "Observe recovery failed")
             require(target_center(decode(self.pull(display)[1])) == original,
                     "The same-turn fixture did not restore the original target")
             print_json(dict(observedEvents=changes))
@@ -431,8 +490,12 @@ class Trial:
             cursor = first[0]["interactionRevisionAtSnapshot"]
             start = first[0]["captureEndNs"]
             delivered = {}
-            with self.stream(display, first, seconds=12) as stream, ThreadPoolExecutor(1) as worker:
-                capture = worker.submit(self.client.pull, display)
+            with self.stream(display, first, seconds=12) as stream:
+                status = self.client.status(display)
+                reject(lambda: self.client.pull(display, phase_seq=status["phaseSeq"]), "PULL_WRONG_PHASE")
+                require(self.client.status(display)["phaseCounters"].get("OBSERVE.pullDemand.OBSERVE")
+                        == status["phaseCounters"].get("OBSERVE.pullDemand.OBSERVE"),
+                        "Forbidden Pull acquired a demand")
                 for step in range(1, 5):
                     self.stimulate(display, "move")
                     expected = cursor + step
@@ -442,10 +505,6 @@ class Trial:
                         if frame[0]["eventRevision"] == expected:
                             break
                     require(expected in delivered, f"No terminal outcome for revision {expected}")
-                concurrent = capture.result(timeout=10)
-                self.save(concurrent)
-                require(concurrent[0]["captureSequence"] > first[0]["captureSequence"],
-                        "Concurrent capture sequence went backwards")
             require(list(delivered) == list(range(cursor + 1, cursor + 5)),
                     "Confirmed changes were skipped or duplicated on delivery")
             require(sum(e["kind"] == "change_move" and e["guestNs"] >= start
@@ -453,20 +512,55 @@ class Trial:
             print_json(dict(confirmed=4, delivered=delivered))
 
         with self.display() as display:
+            first = self.launch(display, extra=("--ez", "input", "true", "--ei", "act_churn", "40"))
+            cursor = first[0]["interactionRevisionAtSnapshot"]
+            md = first[0]
+            x, height = md["width"] / 2, md["height"]
+            with self.stream(display, first, seconds=15) as stream:
+                seq = self.client.status(display)["phaseSeq"]
+                result = self.client.send_input(display, md["observationId"], "swipe",
+                                                x, height - 147, x, height - 294, 1000, phase_seq=seq)
+                require(result["dispatchStatus"] == "INPUT_FINISHED", "Long ACT swipe failed")
+                event_count = sum(e["kind"] == "change_move"
+                                  and result["dispatchNs"] <= e["guestNs"] <= result["dispatchEndNs"]
+                                  for e in self.events(display))
+                counters = self.client.status(display)["phaseCounters"]
+                require(event_count > 32 and counters.get("ACT.confirmed", 0) > 32,
+                        "ACT did not commit more changes than the journal can hold")
+                require(not counters.get("THINK.pushDemand.ACT", 0)
+                        and not counters.get("ACT.pushDemand.ACT", 0),
+                        "The long ACT acquired a new Push demand")
+                reject(lambda: self.client.journal(display, cursor), "EVENT_HISTORY_OVERFLOW")
+                fresh = self.pull(display, after=result["actionId"])
+                self.ack(display, result, fresh, "swipe_ack")
+                next_seq = self.begin(display, fresh, push=True, covered_after=cursor)
+                covered = fresh[0]["interactionRevisionAtSnapshot"]
+                control, image = next(stream)
+                require(not image and control["type"] == "THINK_READY"
+                        and control["phaseSeq"] == next_seq
+                        and control["coveredThroughRevision"] == covered,
+                        "Persistent stream did not advance coverage through the long ACT")
+                self.stimulate(display, "move")
+                successor = self.next_push(stream, ("WIDGET",))
+                require(successor[0]["eventRevision"] == covered + 1,
+                        "Covered revisions were replayed or skipped")
+                print_json(dict(actFixtureChanges=event_count, phaseCounters=counters,
+                                coveredRevision=covered, nextRevision=successor[0]["eventRevision"]))
+            require(self.client.status(display)["activeDemands"] == 0, "A demand survived recovery")
+
+        with self.display() as display:
             first = self.launch(display)
             cursor = first[0]["interactionRevisionAtSnapshot"]
-            for step in range(1, 34):
-                self.stimulate(display, "move")
-                wait_until(lambda: self.client.status(display)["interactionRevision"] >= cursor + step,
-                           description=f"independent committed change {step}")
-            reject(lambda: self.client.journal(display, cursor), "EVENT_HISTORY_OVERFLOW")
-            with closing(self.client.subscribe(display, 2, cursor)) as stream:
+            with self.stream(display, first, seconds=90):
+                seq = self.client.status(display)["phaseSeq"]
+                for step in range(1, 34):
+                    self.stimulate(display, "move")
+                    wait_until(lambda: self.client.status(display)["interactionRevision"] >= cursor + step,
+                               description=f"THINK overflow commit {step}")
+            wait_until(lambda: not self.client.status(display)["watching"],
+                       description="old subscriber disconnect")
+            with closing(self.client.subscribe(display, 3, cursor, phase_seq=seq)) as stream:
                 reject(lambda: next(stream), "EVENT_HISTORY_OVERFLOW")
-            fresh = self.pull(display)
-            with self.stream(display, fresh, seconds=5) as stream:
-                self.stimulate(display, "move")
-                self.next_push(stream, ("WIDGET",))
-            require(self.client.status(display)["activeDemands"] == 0, "A demand survived recovery")
 
     def f10(self):
         for gate in (True, False):
@@ -475,35 +569,37 @@ class Trial:
                 md, image = first
                 old = md["interactionRevisionAtSnapshot"]
                 coordinates = target_center(decode(image))
-                # Delay subscription until after input to check the admission gate without a Push.
-                self.stimulate(display, "swap")
-                wait_until(lambda: self.client.status(display)["interactionRevision"] > old,
-                           description="confirmed stale revision")
-                result = self.client.act(display, *coordinates, md["observationId"])
-                print_json(dict(gate=gate, oldCoordinates=coordinates, action=result))
-                if gate:
-                    require(result["dispatchStatus"] == "STALE_OBSERVATION"
-                            and not result.get("inputEventsAttempted", 0)
-                            and not any(e["kind"] == "wrong_target_ack" for e in self.events(display)),
-                            "Gate admitted an obsolete coordinate")
-                    with self.stream(display, first) as stream:
+                # Leave the replacement unread when exercising the stale input gate.
+                with ExitStack() as resources:
+                    stream = resources.enter_context(self.stream(display, first)) if gate else None
+                    seq = self.client.status(display)["phaseSeq"] if gate else self.begin(display, first)
+                    self.stimulate(display, "swap")
+                    wait_until(lambda: self.client.status(display)["interactionRevision"] > old,
+                               description="confirmed stale revision")
+                    result = self.client.act(display, *coordinates, md["observationId"], phase_seq=seq)
+                    print_json(dict(gate=gate, oldCoordinates=coordinates, action=result))
+                    if gate:
+                        require(result["dispatchStatus"] == "STALE_OBSERVATION"
+                                and not result.get("inputEventsAttempted", 0)
+                                and not any(e["kind"] == "wrong_target_ack" for e in self.events(display)),
+                                "Gate admitted an obsolete coordinate")
                         replacement = self.next_push(stream, ("WIDGET",))
-                    require(target_center(decode(replacement[1])) != coordinates,
-                            "Replacement target did not move")
-                    self.tap(display, replacement)
-                else:
-                    require(result["dispatchStatus"] == "INPUT_FINISHED", "Ungated input failed")
-                    final = self.pull(display, after=result["actionId"])
-                    self.ack(display, result, final, "wrong_target_ack")
+                        require(target_center(decode(replacement[1])) != coordinates,
+                                "Replacement target did not move")
+                        self.tap(display, replacement)
+                    else:
+                        require(result["dispatchStatus"] == "INPUT_FINISHED", "Ungated input failed")
+                        final = self.pull(display, after=result["actionId"])
+                        self.ack(display, result, final, "wrong_target_ack")
         # Repeat with real planner futures and capture actual replacement/ACK evidence.
         with self.display() as display:
-            run(self.client, display, "push", self.out, 8, late_planner=True)
+            run(self.client, display, "phases", self.out, 8, late_planner=True)
 
     def f11(self):
         with self.display() as display:
             reject(lambda: self.client.status(dict(display, ownerToken=str(uuid4()))), "INVALID_HANDLE")
             first = self.launch(display)
-            with self.stream(display, first):
+            with self.stream(display, first, start_think=False):
                 pass
             wait_until(lambda: not self.client.status(display)["watching"],
                        description="disconnected subscriber cleanup")
@@ -525,9 +621,10 @@ class Trial:
             frame = self.launch(closing_display, extra=("--ez", "input", "true"))
             source = frame[0]
             x, height = source["width"] / 2, source["height"]
+            seq = self.begin(closing_display, frame)
             with ThreadPoolExecutor(1) as worker:
                 swipe = worker.submit(self.client.send_input, closing_display, source["observationId"],
-                                      "swipe", x, height - 147, x, height - 295, 1000)
+                                      "swipe", x, height - 147, x, height - 295, 1000, phase_seq=seq)
                 wait_until(lambda: not swipe.done() and any(
                     e["kind"] == "scroll_offset" for e in self.events(closing_display)),
                     seconds=3, description="in-flight Android scroll before release")
@@ -593,13 +690,17 @@ class Trial:
             frames = [self.launch(d, component=COMPONENTS[i], slot=i + 1)
                       for i, d in enumerate(displays)]
             require(len({d["displayId"] for d in displays}) == len(displays), "Duplicate display identity")
+            phases = []
             for i, (display, frame) in enumerate(zip(displays, frames)):
                 require(state_code(decode(frame[1])) >> 11 == i + 1, "Display content was crossed")
                 foreign = frames[(i + 1) % len(frames)][0]["observationId"]
-                result = self.client.act(display, 360, 640, foreign)
+                seq = self.begin(display, frame)
+                phases.append(seq)
+                result = self.client.act(display, 360, 640, foreign, phase_seq=seq)
                 require(result["dispatchStatus"] == "UNKNOWN_OBSERVATION",
                         "Cross-display observation was accepted")
-            frames = [self.tap(display, frame) for display, frame in zip(displays, frames)]
+            frames = [self.tap(display, frame, phase_seq=seq)
+                      for display, frame, seq in zip(displays, frames, phases)]
             ready = Barrier(len(displays), timeout=8)
 
             def observe(display, frame):
@@ -617,6 +718,46 @@ class Trial:
                             and pushed[0]["displayId"] == display["displayId"],
                             "Concurrent Push crossed display boundaries")
 
+        # Use fresh displays for the mixed-phase control and reverse the roles.
+        with self.display() as a, self.display() as b:
+            displays = (a, b)
+            frames = [self.launch(d, component=COMPONENTS[i], slot=i + 1,
+                                  extra=("--ez", "input", "true")) for i, d in enumerate(displays)]
+            for acting in (0, 1):
+                watching = 1 - acting
+                d, neighbor = displays[acting], displays[watching]
+                md = frames[acting][0]
+                with self.stream(d, frames[acting], seconds=12), self.stream(neighbor, frames[watching],
+                                                                            seconds=12) as stream:
+                    phase = self.client.status(d)["phaseSeq"]
+                    x, height = md["width"] / 2, md["height"]
+                    before = self.client.status(d)["phaseCounters"].get("THINK.pushDemand.THINK", 0)
+                    with ThreadPoolExecutor(1) as worker:
+                        action = worker.submit(self.client.send_input, d, md["observationId"], "swipe",
+                                               x, height - 147, x, height - 294, 1000, phase_seq=phase)
+                        wait_until(lambda: self.client.status(d)["phase"] == "ACT",
+                                   description="active swipe on first display")
+                        reject(lambda: self.client.send_input(d, md["observationId"], "tap", x, height / 2,
+                                                              phase_seq=phase + 1), "ACT_WRONG_PHASE")
+                        reject(lambda: self.client.pull(d, phase_seq=phase + 1), "PULL_WRONG_PHASE")
+                        self.stimulate(d, "move")
+                        self.stimulate(neighbor, "move")
+                        received = self.next_push(stream, ("WIDGET",))
+                        finished = action.result(timeout=9)
+                    require(received[0]["displayId"] == neighbor["displayId"],
+                            "Mixed-phase Push crossed a display boundary")
+                    require(finished["dispatchStatus"] == "INPUT_FINISHED", "Mixed-phase swipe failed")
+                    frames[acting] = self.pull(d, after=finished["actionId"])
+                    after = self.client.status(d)["phaseCounters"]
+                    require(after.get("THINK.pushDemand.THINK", 0) == before
+                            and after.get("ACT.confirmed", 0) > 0,
+                            "The ACT display produced a new Push or lacked a committed scroll")
+                    self.client.observe(neighbor, received[0]["phaseSeq"])
+                    frames[watching] = self.pull(neighbor)
+                for display in displays:
+                    wait_until(lambda: not self.client.status(display)["watching"],
+                               description="mixed-phase subscriber cleanup")
+
     def f14(self):
         with self.display() as external:
             frame = self.launch(external, scene="Surface", strict=False)
@@ -629,16 +770,16 @@ class Trial:
             first = self.pull(display, strict=False)
             if first[0]["freshnessStatus"] != "VERIFIED":
                 raise Unsupported("Settings has unsupported window/producer coverage on this image")
-            with self.stream(display, first) as stream:
+            with self.stream(display, first):
                 before = first[0]
+                seq = self.client.status(display)["phaseSeq"]
                 action = self.client.send_input(display, before["observationId"], "swipe",
-                                                360, 900, 360, 400, 400)
+                                                360, 900, 360, 400, 400, phase_seq=seq)
                 require(action["dispatchStatus"] == "INPUT_FINISHED", "Settings swipe not dispatched")
-                pushed = self.next_push(stream, ("WIDGET", "WINDOW"))
-                require(pushed[0]["freshnessStatus"] == "VERIFIED"
-                        and pushed[0]["eventRevision"] > first[0]["interactionRevisionAtSnapshot"],
+                frame = self.pull(display, after=action["actionId"])
+                require(frame[0]["interactionRevisionAtSnapshot"] > before["interactionRevisionAtSnapshot"],
                         "Settings scroll lacks a new verified structural revision")
-                before_image, after_image = decode(first[1]), decode(pushed[1])
+                before_image, after_image = decode(first[1]), decode(frame[1])
                 changed_rows = sum(a != b for a, b in zip(
                     before_image.rows[150:900], after_image.rows[150:900]))
                 print_json(dict(settingsChangedRows=changed_rows))
@@ -672,7 +813,9 @@ def main():
                  ("ro.build.fingerprint", "ro.build.type", "ro.debuggable", "ro.product.cpu.abi")}
         if props["ro.debuggable"] != "1":
             raise Blocked("ADB target is a stock user image. Patched userdebug Cuttlefish required")
-        client.run("shell", "cmd", "display", "agentdisplay", "help")
+        help_text = client.run("shell", "cmd", "display", "agentdisplay", "help")
+        if b"think|observe|stop" not in help_text:
+            raise Blocked("AgentDisplay Revision 3 phase commands are unavailable on this image")
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
         prerequisite_error = str(error)
     else:

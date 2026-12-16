@@ -11,15 +11,15 @@ public final class JournalCheck {
 
     public static void main(String[] args) {
         var journal = new AgentDisplayJournal(3);
-        journal.record("WIDGET", 10, 20);
+        journal.record("WIDGET", 10, 20, "THINK", 2);
         long pullRevision = journal.revision();
-        journal.record("WINDOW", 30, 40);
-        journal.record("DISPLAY", 50, 60);
+        journal.record("WINDOW", 30, 40, "THINK", 2);
+        journal.record("DISPLAY", 50, 60, "THINK", 2);
         // Both changes occurred before subscribe READY. A late resubscribe sees the same history.
         require(journal.after(pullRevision).stream().map(AgentDisplayJournal.Event::kind)
                 .toList().equals(List.of("WINDOW", "DISPLAY")));
         require(journal.after(pullRevision).get(0).sourceNs() == 30);
-        journal.record("WIDGET", 70, 80);
+        journal.record("WIDGET", 70, 80, "THINK", 2);
         require(journal.after(pullRevision).size() == 3);
         try {
             journal.after(0);
