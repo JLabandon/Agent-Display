@@ -53,6 +53,9 @@ class DeviceTransport:
     def think(self, observation, push, covered_after):
         return self.client.think(self.handle, observation, push=push, covered_after=covered_after)
 
+    def replacement(self, phase_seq, cursor, reason):
+        return self.client.replacement(self.handle, phase_seq, cursor, reason)
+
     def observe(self, phase_seq):
         return self.client.observe(self.handle, phase_seq)
 
@@ -104,7 +107,7 @@ def run(client, handle, mode, out, think_seconds, *, allow_unverified=False, lat
             return "swipe", width / 2, height - 147, width / 2, height - 294, 520
         return await asyncio.to_thread(lambda: target_center(decode(frame[1])))
 
-    runtime = Runtime(DeviceTransport(client, handle, out), plan, record, replacement_grace=2.5,
+    runtime = Runtime(DeviceTransport(client, handle, out), plan, record,
                       allow_unverified=allow_unverified, cancel_planner=not late_planner)
     result = asyncio.run(runtime.run(initial, subscribe=mode != "loop",
                                      rounds=2 if mode == "phases" else 1,

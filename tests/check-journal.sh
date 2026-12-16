@@ -10,6 +10,11 @@ trap 'rm -rf "$out"' EXIT
     "$base/services/core/java/com/android/server/display/AgentDisplayJournal.java" \
     "$base/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java" \
     "$base/services/core/java/com/android/server/display/AgentDisplayPhase.java" \
-    "$root/tests/JournalCheck.java" "$root/tests/PhaseCheck.java"
+    "$base/services/core/java/com/android/server/display/AgentDisplayDemand.java" \
+    "$base/services/core/java/com/android/server/display/AgentDisplayHistory.java" \
+    "$root/tests/JournalCheck.java" "$root/tests/PhaseCheck.java" \
+    "$root/tests/DemandCheck.java" "$root/tests/HistoryCheck.java"
 "$jdk/bin/java" -cp "$out" com.android.server.display.JournalCheck
 "$jdk/bin/java" -cp "$out" com.android.server.display.PhaseCheck
+"$jdk/bin/java" -cp "$out" com.android.server.display.HistoryCheck
+"$jdk/bin/java" -cp "$out" com.android.server.display.DemandCheck

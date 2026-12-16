@@ -21,6 +21,38 @@ def pushed(revision, sequence, identifier, event_revision=None, phase_seq=2):
     return metadata, image
 
 
+def replacement(head, cursor):
+    return dict(replacementState="PENDING" if head > cursor else "NO_SUCCESSOR",
+                replacementExpectedRevision=head, replacementBudgetMs=7250 if head > cursor else 0)
+
+
+def failed_event(revision, reason, head=None):
+    return dict(eventRevision=revision, phaseSeq=2, freshnessStatus="FAILED", error=reason,
+                **replacement(revision if head is None else head, revision)), b""
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+        self.waiters = []
+
+    def __call__(self):
+        return self.now
+
+    async def sleep(self, delay):
+        if delay <= 0:
+            return
+        waiter = asyncio.get_running_loop().create_future()
+        self.waiters.append((self.now + delay, waiter))
+        await waiter
+
+    def advance(self, seconds):
+        self.now += seconds
+        for deadline, waiter in self.waiters:
+            if self.now >= deadline and not waiter.done():
+                waiter.set_result(None)
+
+
 class FakeDevice:
     def __init__(self):
         self.waiting = asyncio.Queue()
@@ -54,7 +86,8 @@ class FakeDevice:
         ready = dict(type="THINK_READY", phase="THINK", phaseSeq=self.phase_seq,
                      observationId=metadata["observationId"], coveredThroughRevision=baseline,
                      coveredAfterRevision=covered_after,
-                     resumeFromRevision=baseline, headRevision=max(baseline, self.head))
+                     resumeFromRevision=baseline, headRevision=max(baseline, self.head),
+                     **replacement(max(baseline, self.head), baseline))
         if push:
             self.loop.call_soon_threadsafe(self.waiting.put_nowait, (ready, b""))
         return ready
@@ -68,7 +101,12 @@ class FakeDevice:
             self.phase_seq += 2
             return dict(actionId=f"act-{self.action_number}", dispatchStatus=status,
                         phase="OBSERVE", phaseSeq=self.phase_seq)
-        return dict(dispatchStatus=status, phase="THINK", phaseSeq=self.phase_seq)
+        return dict(actionId=f"act-{self.action_number}", dispatchStatus=status,
+                    phase="THINK", phaseSeq=self.phase_seq)
+
+    def replacement(self, phase_seq, cursor, reason):
+        assert phase_seq == self.phase_seq
+        return replacement(max(cursor, self.head), cursor)
 
     def observe(self, phase_seq):
         assert phase_seq == self.phase_seq
@@ -85,7 +123,7 @@ class FakeDevice:
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
-    async def start(self, cancel=False, head=1, rounds=1, subscribe=True):
+    async def start(self, cancel=False, head=1, rounds=1, subscribe=True, clock=None):
         self.device = FakeDevice()
         self.device.head = head
         self.futures = asyncio.Queue()
@@ -101,7 +139,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.history.append(value)
             self.logs.put_nowait(value)
 
-        self.runtime = Runtime(self.device, planner, record, cancel_planner=cancel)
+        timing = {} if clock is None else dict(clock=clock, sleep=clock.sleep)
+        self.runtime = Runtime(self.device, planner, record, cancel_planner=cancel, **timing)
         self.job = asyncio.create_task(self.runtime.run(
             frame(1, 1, "old"), subscribe=subscribe, timeout=3, rounds=rounds))
         self.addAsyncCleanup(self.clean_up)
@@ -154,8 +193,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_superseded_event_invalidates_until_image(self):
         await self.start()
         _, _, old = await self.next_plan()
-        await self.device.waiting.put((dict(eventRevision=2, phaseSeq=2, freshnessStatus="FAILED",
-                                            error="SUPERSEDED"), b""))
+        await self.device.waiting.put(failed_event(2, "SUPERSEDED", head=3))
         await self.expect("awaiting_replacement")
         old.set_result((1, 1))
         await self.expect("planner_result_discarded")
@@ -176,6 +214,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_gate_reject_waits_for_replacement(self):
         await self.start()
         self.device.responses = ["STALE_OBSERVATION"]
+        self.device.head = 2
         _, _, old = await self.next_plan()
         old.set_result((1, 1))
         await self.expect("action_result")
@@ -198,8 +237,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_ready_replays_changes_before_starting_first_plan(self):
         await self.start(head=3)
-        await self.device.waiting.put((dict(eventRevision=2, phaseSeq=2, freshnessStatus="FAILED",
-                                            error="SUPERSEDED"), b""))
+        await self.device.waiting.put(failed_event(2, "SUPERSEDED", head=3))
         await self.expect("awaiting_replacement")
         self.assertTrue(self.futures.empty())
         await self.device.waiting.put(pushed(3, 3, "replacement"))
@@ -212,22 +250,25 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_last_failed_push_terminates_without_input(self):
         await self.start(cancel=True)
         _, _, old = await self.next_plan()
-        await self.device.waiting.put((dict(eventRevision=2, phaseSeq=2, freshnessStatus="FAILED",
-                                            error="CAPTURE_FAILED"), b""))
-        with self.assertRaisesRegex(RuntimeError, "No replacement observation after FAILED"):
+        await self.device.waiting.put(failed_event(2, "CAPTURE_FAILED"))
+        with self.assertRaisesRegex(RuntimeError, "No replacement observation after CAPTURE_FAILED"):
             await self.job
         self.assertTrue(old.cancelled())
         self.assertEqual(self.device.received, [])
         self.assertEqual(self.runtime.plans, {})
 
-    async def test_gate_reject_without_successor_has_a_terminal_state(self):
+    async def test_gate_reject_without_successor_recovers_once_then_stops(self):
         await self.start()
-        self.device.responses = ["REJECTED_BEFORE_DISPATCH"]
+        self.device.responses = ["STRUCTURE_UPDATE_PENDING", "STRUCTURE_UPDATE_PENDING"]
         _, _, old = await self.next_plan()
         old.set_result((1, 1))
-        with self.assertRaisesRegex(RuntimeError, "No replacement observation after REJECTED"):
+        _, observed, recovered = await self.next_plan()
+        self.assertEqual(observed, "after-3")
+        recovered.set_result((2, 2))
+        with self.assertRaisesRegex(RuntimeError, "Repeated pre-dispatch rejection"):
             await self.job
-        self.assertEqual(self.device.received, [(1, 1, "old")])
+        self.assertEqual(self.device.received, [(1, 1, "old"), (2, 2, "after-3")])
+        self.assertEqual(self.device.pulls, [(None, 3)])
         await self.expect("terminal_no_replacement")
 
     async def test_reconnect_stops_on_journal_overflow(self):
@@ -371,6 +412,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await self.job
         self.assertEqual(self.device.received, [(1, 1, "old")])
         self.assertEqual(self.device.pulls, [])
+        self.assertEqual((await self.expect("terminal_input"))["actionId"], "act-1")
         self.assertTrue(self.device.stopped)
 
     async def test_pull_only_refreshes_a_raced_baseline_before_planning(self):
@@ -442,7 +484,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(cursor, 1)
             yield dict(type="READY"), b""
             yield dict(type="THINK_READY", phaseSeq=2, coveredThroughRevision=1,
-                       coveredAfterRevision=1, resumeFromRevision=1, headRevision=2), b""
+                       coveredAfterRevision=1, resumeFromRevision=1, headRevision=2,
+                       **replacement(2, 1)), b""
             yield pushed(2, 2, "resumed")
             await asyncio.Future()
 
@@ -456,3 +499,82 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.job
         self.assertEqual(self.device.thought, [(2, 1)])
         self.assertEqual(self.device.pulls, [("act-1", 4)])
+
+    async def test_delayed_successor_uses_producer_budget(self):
+        clock = FakeClock()
+        await self.start(clock=clock)
+        _, _, old = await self.next_plan()
+        await self.device.waiting.put(failed_event(2, "SUPERSEDED", head=3))
+        pending = await self.expect("awaiting_replacement")
+        self.assertEqual(pending["expectedRevision"], 3)
+        clock.advance(1.25)
+        old.set_result((1, 1))
+        await self.expect("planner_result_discarded")
+        self.assertFalse(self.job.done())
+        await self.device.waiting.put(pushed(3, 3, "slow-successor"))
+        _, name, plan = await self.next_plan()
+        self.assertEqual(name, "slow-successor")
+        plan.set_result((2, 2))
+        await self.job
+        self.assertEqual(self.device.received, [(2, 2, "slow-successor")])
+        self.assertEqual(self.device.pulls, [("act-1", 4)])
+
+    async def test_replacement_budget_never_extends_past_task_deadline(self):
+        clock = FakeClock()
+        await self.start(clock=clock, cancel=True)
+        await self.next_plan()
+        for revision in range(2, 5):
+            await self.device.waiting.put(failed_event(revision, "SUPERSEDED", head=revision + 1))
+            budget = await self.expect("awaiting_replacement")
+            self.assertEqual(budget["hostDeadlineNs"], 3_000_000_000)
+            clock.advance(.75)
+        clock.advance(1)
+        with self.assertRaises(TimeoutError):
+            await self.job
+        self.assertEqual(self.device.received, [])
+
+    async def test_terminal_think_overflow_does_not_retry_stream(self):
+        await self.start()
+        await self.next_plan()
+        await self.runtime.inbox.put(("stream_lost", (0, RuntimeError("EVENT_HISTORY_OVERFLOW"))))
+        with self.assertRaisesRegex(RuntimeError, "EVENT_HISTORY_OVERFLOW"):
+            await self.job
+        self.assertEqual(self.device.requested_after, [1])
+        self.assertTrue(self.device.stopped)
+
+    async def test_disconnect_during_in_flight_action_rejects_stale_think_ready(self):
+        from threading import Event
+
+        await self.start()
+        entered, finish = Event(), Event()
+        old_action = self.device.act
+
+        def pending_act(*args):
+            entered.set()
+            if not finish.wait(2):
+                raise RuntimeError("input remained blocked")
+            return old_action(*args)
+
+        async def reconnected(seconds, seq, cursor):
+            self.device.requested_after.append(cursor)
+            self.assertEqual((seq, cursor), (2, 1))
+            yield dict(type="READY", phase="ACT", phaseSeq=3), b""
+            yield dict(type="THINK_READY", phaseSeq=1, coveredThroughRevision=0), b""
+            await asyncio.Future()
+
+        self.device.act = pending_act
+        _, _, plan = await self.next_plan()
+        plan.set_result((1, 1))
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+            self.device.watch = reconnected
+            await self.device.waiting.put(None)
+            await self.expect("stream_lost")
+            self.assertEqual((await self.expect("obsolete_push"))["phaseSeq"], 1)
+            self.assertTrue(self.futures.empty())
+        finally:
+            finish.set()
+        result, final = await self.job
+        self.assertEqual(result["actionId"], final[0]["afterActionId"])
+        self.assertEqual(self.device.thought, [(2, 1)])
+        self.assertEqual(self.device.received, [(1, 1, "old")])

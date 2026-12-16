@@ -15,7 +15,7 @@ import time
 import uuid
 
 PNG = b"\x89PNG\r\n\x1a\n"
-PROTOCOL = 2
+PROTOCOL = 3
 MAX_META = 64 * 1024
 MAX_PNG = 16 * 1024 * 1024
 COMPONENT = re.compile(r"[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+\Z")
@@ -65,6 +65,12 @@ async def read_async_frame(stream):
     return decode_frame(await stream.readexactly(metadata_size), await stream.readexactly(image_size))
 
 
+class InputCommandError(RuntimeError):
+    def __init__(self, action_id, detail):
+        super().__init__(detail)
+        self.action_id = action_id
+
+
 class Client:
     def __init__(self, adb, serial):
         self.adb = [adb, "-s", serial]
@@ -93,7 +99,7 @@ class Client:
             # Release the newly allocated display even if the patched guest uses an older protocol.
             handle["adbSerial"] = self.serial
             self.release(handle)
-            raise RuntimeError("AgentDisplay Revision 3 protocol required")
+            raise RuntimeError("AgentDisplay shell/frame protocol 3 required")
         handle["adbSerial"] = self.serial
         return handle
 
@@ -150,6 +156,9 @@ class Client:
         return self.phase_command(handle, "think", observation["phaseSeq"], observation["observationId"],
                                   observation["interactionRevisionAtSnapshot"], covered_after, int(push))
 
+    def replacement(self, handle, phase_seq, cursor, reason):
+        return self.phase_command(handle, "replacement", phase_seq, cursor, reason)
+
     def observe(self, handle, phase_seq):
         return self.phase_command(handle, "observe", phase_seq)
 
@@ -178,11 +187,14 @@ class Client:
 
     def send_input(self, handle, source, kind, *payload, phase_seq):
         action = uuid.uuid4().hex
-        result = json.loads(self.command("act", handle, phase_seq, action, source, kind, *payload))
-        self.check_target(result, handle)
-        if result["actionId"] != action:
-            raise ValueError("Action correlation failed")
-        return result
+        try:
+            result = json.loads(self.command("act", handle, phase_seq, action, source, kind, *payload))
+            self.check_target(result, handle)
+            if result["actionId"] != action:
+                raise ValueError("Action correlation failed")
+            return result
+        except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
+            raise InputCommandError(action, str(error)) from error
 
     def subscribe(self, handle, seconds, after=0, *, phase_seq=0):
         import shlex

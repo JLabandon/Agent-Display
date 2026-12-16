@@ -15,16 +15,27 @@ class Plan:
     payload: tuple
 
 
+@dataclass(frozen=True)
+class Replacement:
+    phase_seq: int
+    expected: int
+    deadline: float
+    reason: str
+
+
 class Runtime:
     def __init__(self, transport, planner, record, *, allow_unverified=False,
-                 cancel_planner=True, stream_seconds=35, replacement_grace=.25, settlement_timeout=20):
+                 cancel_planner=True, stream_seconds=35, settlement_timeout=20,
+                 clock=time.monotonic, sleep=asyncio.sleep):
         self.transport = transport
         self.planner = planner
         self.record = record
         self.allow_unverified = allow_unverified
         self.cancel_planner = cancel_planner
         self.stream_seconds = stream_seconds
-        self.replacement_grace = replacement_grace
+        self.clock, self.sleep = clock, sleep
+        self.expires = 0.0
+        self.replacement = None
         self.settlement_timeout = settlement_timeout
         self.planned_epoch = -1
         self.pending_input = None
@@ -93,6 +104,11 @@ class Runtime:
         self.current = self.latest = frame
         self.capture_sequence = sequence
         self.minimum_revision = revision
+        if self.replacement is not None and revision >= self.replacement.expected:
+            self.log("replacement_arrived", phaseSeq=self.phase_seq, revision=revision,
+                     expectedRevision=self.replacement.expected,
+                     hostArrivalNs=metadata.get("hostReceivedNs", time.monotonic_ns()))
+            self.clear_replacement()
         self.log("snapshot_accepted", epoch=self.epoch, sequence=sequence, revision=revision,
                  observationId=metadata["observationId"], trigger=metadata.get("trigger"))
         return True
@@ -108,16 +124,52 @@ class Runtime:
             self.plans[epoch] = task
             task.add_done_callback(lambda _: self.plans.pop(epoch, None))
 
-    def await_replacement(self, reason):
+    def clear_replacement(self):
         if self.replacement_timer is not None:
             self.replacement_timer.cancel()
-        epoch = self.epoch
+        self.replacement = self.replacement_timer = None
 
-        async def after_grace():
-            await asyncio.sleep(self.replacement_grace)
-            await self.enqueue("replacement_missing", (epoch, reason))
+    def await_replacement(self, metadata, reason):
+        state = metadata["replacementState"]
+        expected = metadata["replacementExpectedRevision"]
+        if state in {"SOURCE_OVERFLOW", "THINK_HISTORY_LOST", "PHASE_CHANGED"}:
+            raise RuntimeError(state)
+        if state == "DISCONNECTED":
+            self.ready = False
+            self.log("replacement_disconnected", phaseSeq=self.phase_seq, reason=reason)
+            return
+        if state == "NO_SUCCESSOR":
+            if self.inflight:
+                self.log("replacement_absent_while_action_pending", phaseSeq=self.phase_seq,
+                         reason=reason)
+                return
+            self.log("terminal_no_replacement", phaseSeq=self.phase_seq, reason=reason,
+                     expectedRevision=expected)
+            raise RuntimeError(f"No replacement observation after {reason}")
+        if state != "PENDING" or expected <= self.cursor or metadata["replacementBudgetMs"] <= 0:
+            raise RuntimeError("Invalid replacement budget from AgentDisplay")
+        self.ready_head = max(self.ready_head, expected)
+        deadline = min(self.expires, self.clock() + metadata["replacementBudgetMs"] / 1000)
+        if self.replacement is not None:
+            # Later failures can shrink an existing budget or raise the expected revision.
+            deadline = min(deadline, self.replacement.deadline)
+        self.clear_replacement()
+        wait = self.replacement = Replacement(self.phase_seq, self.ready_head, deadline, reason)
+        self.log("awaiting_replacement", phaseSeq=wait.phase_seq, reason=reason,
+                 expectedRevision=wait.expected, hostDeadlineNs=int(deadline * 1e9),
+                 guestDeadlineNs=metadata.get("replacementDeadlineGuestNs"))
 
-        self.replacement_timer = self.spawn(after_grace())
+        async def deadline_reached():
+            await self.sleep(max(0, wait.deadline - self.clock()))
+            await self.enqueue("replacement_missing", wait)
+
+        self.replacement_timer = self.spawn(deadline_reached())
+
+    async def device_call(self, operation, *arguments):
+        remaining = self.expires - self.clock()
+        if remaining <= 0:
+            raise TimeoutError("Runtime deadline exceeded")
+        return await asyncio.wait_for(asyncio.to_thread(operation, *arguments), remaining)
 
     async def invoke_planner(self, epoch, phase_seq, frame):
         observation = frame[0]["observationId"]
@@ -152,6 +204,9 @@ class Runtime:
                 raise
             except (EOFError, OSError, ValueError, RuntimeError, asyncio.TimeoutError) as error:
                 await self.enqueue("stream_lost", (attempt, error))
+                if str(error).rsplit(":", 1)[-1].strip() in {
+                        "EVENT_HISTORY_OVERFLOW", "THINK_HISTORY_LOST", "SOURCE_OVERFLOW", "SESSION_STOPPED"}:
+                    return
                 if attempt == 0:
                     await asyncio.sleep(.35)
 
@@ -165,9 +220,11 @@ class Runtime:
             # Only explicit pre-dispatch structure failures are eligible for replacement.
             reason = str(error).rsplit(":", 1)[-1].strip()
             if reason in {"STRUCTURE_UPDATE_PENDING", "ACTION_CONFIG_CHANGED", "PUSH_DISCONNECTED"}:
-                await self.enqueue("action", (plan, {"dispatchStatus": reason}))
+                await self.enqueue("action", (plan, {"dispatchStatus": reason,
+                                                       "actionId": getattr(error, "action_id", None)}))
             else:
-                self.log("input_transport_error", epoch=plan.epoch, outcome="UNKNOWN")
+                self.log("input_transport_error", epoch=plan.epoch, outcome="UNKNOWN",
+                         actionId=getattr(error, "action_id", None))
                 await self.enqueue("fault", error)
 
     async def finish_observation(self, action, phase_seq):
@@ -183,19 +240,19 @@ class Runtime:
         meta = self.current[0]
         covered_after = self.cursor
         try:
-            control = await asyncio.to_thread(self.transport.think, meta, subscribe, covered_after)
+            control = await self.device_call(self.transport.think, meta, subscribe, covered_after)
         except RuntimeError as error:
             if subscribe or str(error).rsplit(":", 1)[-1].strip() != "THINK_BASELINE_STALE":
                 raise
             # Pull-only has no replacement stream. Refresh once while still in OBSERVE.
-            frame = await asyncio.to_thread(
+            frame = await self.device_call(
                 self.transport.pull_after, meta.get("afterActionId"), self.phase_seq)
             if frame[0]["phaseSeq"] != self.phase_seq or not self.accept(frame):
                 raise RuntimeError("Pull-only baseline refresh lacks current evidence")
             meta = frame[0]
             self.log("pull_only_baseline_refresh", phaseSeq=self.phase_seq,
                      observationId=meta["observationId"])
-            control = await asyncio.to_thread(self.transport.think, meta, False, covered_after)
+            control = await self.device_call(self.transport.think, meta, False, covered_after)
         revision = meta["interactionRevisionAtSnapshot"]
         if (control["observationId"] != meta["observationId"]
                 or control["coveredThroughRevision"] != revision
@@ -231,8 +288,8 @@ class Runtime:
             if (self.current is None and self.latest is not None
                     and self.latest[0]["interactionRevisionAtSnapshot"] >= self.ready_head):
                 self.current = self.latest
-            if self.current is None:
-                self.await_replacement("reconnect")
+            if self.current is None or self.cursor < self.ready_head:
+                self.await_replacement(metadata, "THINK_READY")
             self.maybe_plan()
             return
         revision = metadata.get("eventRevision", -1)
@@ -247,16 +304,17 @@ class Runtime:
         if not self.accept(frame) and revision > self.minimum_revision:
             self.minimum_revision = revision
             self.replace()
-            self.log("awaiting_replacement", eventRevision=revision, phaseSeq=seq)
-            self.await_replacement(metadata["freshnessStatus"])
+            self.await_replacement(metadata, metadata.get("error", metadata["freshnessStatus"]))
         self.maybe_plan()
 
     async def recover_before_dispatch(self, outcome, subscribe):
         if outcome.get("phase") != "OBSERVE":
-            control = await asyncio.to_thread(self.transport.observe, self.phase_seq)
-            outcome = control
+            outcome = await self.device_call(self.transport.observe, self.phase_seq)
+        if outcome.get("stopped") or outcome.get("phase") != "OBSERVE":
+            raise RuntimeError("Recovery OBSERVE refused after terminal history or phase failure")
+        self.clear_replacement()
         self.phase, self.phase_seq = outcome["phase"], outcome["phaseSeq"]
-        frame = await asyncio.to_thread(self.transport.pull_after, None, self.phase_seq)
+        frame = await self.device_call(self.transport.pull_after, None, self.phase_seq)
         if frame[0]["phaseSeq"] != self.phase_seq or not self.accept(frame):
             raise RuntimeError("Recovery observation lacks current evidence")
         self.log("recovery_pull", phaseSeq=self.phase_seq, observationId=frame[0]["observationId"])
@@ -273,11 +331,11 @@ class Runtime:
         self.needs_think = True
         if subscribe:
             self.spawn(self.observe_push())
-        expires = time.monotonic() + timeout
+        self.expires = self.clock() + timeout
         try:
             await self.start_think(subscribe)
             while True:
-                remaining = expires - time.monotonic()
+                remaining = self.expires - self.clock()
                 if remaining <= 0:
                     raise TimeoutError("Runtime deadline exceeded")
                 kind, value = await asyncio.wait_for(self.inbox.get(), remaining)
@@ -308,6 +366,7 @@ class Runtime:
                     if status == "INPUT_FINISHED":
                         if outcome.get("phase") != "OBSERVE" or outcome["phaseSeq"] <= self.phase_seq:
                             raise RuntimeError("Completed input did not advance to OBSERVE")
+                        self.clear_replacement()
                         self.phase, self.phase_seq = outcome["phase"], outcome["phaseSeq"]
                         self.ready = False
                         self.awaiting_final = True
@@ -315,19 +374,28 @@ class Runtime:
                     elif status in {"STALE_OBSERVATION", "ACTION_CONFIG_CHANGED",
                                     "STRUCTURE_UPDATE_PENDING", "REJECTED_BEFORE_DISPATCH",
                                     "PUSH_DISCONNECTED"}:
-                        if outcome.get("phase") == "OBSERVE" or not subscribe:
+                        if (outcome.get("phase") != "OBSERVE" and plan.epoch != self.epoch
+                                and self.current is not None):
+                            self.maybe_plan()
+                            continue
+                        self.replace()
+                        recover = outcome.get("phase") == "OBSERVE" or not subscribe
+                        if not recover:
+                            meta = await self.device_call(
+                                self.transport.replacement, self.phase_seq, self.cursor, status)
+                            recover = meta["replacementState"] == "NO_SUCCESSOR"
+                            if not recover:
+                                self.await_replacement(meta, status)
+                        if recover:
                             if recovery_used:
+                                self.log("terminal_no_replacement", phaseSeq=self.phase_seq, reason=status)
                                 raise RuntimeError("Repeated pre-dispatch rejection: " + status)
                             recovery_used = True
+                            self.log("gate_recovery_observe", phaseSeq=self.phase_seq, reason=status)
                             await self.recover_before_dispatch(outcome, subscribe)
-                        else:
-                            if plan.epoch == self.epoch:
-                                self.replace()
-                            if self.current is None:
-                                self.await_replacement(status)
-                            self.maybe_plan()
                     else:
-                        self.log("terminal_input", outcome=status)
+                        self.log("terminal_input", outcome=status, actionId=outcome.get("actionId"),
+                                 phaseSeq=outcome.get("phaseSeq", self.phase_seq))
                         raise RuntimeError("Input failed: " + status)
                 elif kind == "final":
                     action, frame = value
@@ -344,11 +412,12 @@ class Runtime:
                     self.needs_think = True
                     await self.start_think(subscribe)
                 elif kind == "replacement_missing":
-                    epoch, reason = value
-                    if (self.phase == "THINK" and epoch == self.epoch and self.current is None
-                            and not self.inflight and not self.awaiting_final):
-                        self.log("terminal_no_replacement", epoch=epoch, reason=reason)
-                        raise RuntimeError(f"No replacement observation after {reason}")
+                    if value is self.replacement and not self.awaiting_final:
+                        if not self.inflight:
+                            self.log("terminal_no_replacement", phaseSeq=value.phase_seq,
+                                     reason="PRODUCTION_BUDGET_EXPIRED",
+                                     expectedRevision=value.expected)
+                            raise TimeoutError(f"Replacement production deadline exceeded after {value.reason}")
                 elif kind == "planner_error":
                     epoch, error = value
                     if epoch == self.epoch:
@@ -360,6 +429,11 @@ class Runtime:
                     if self.phase == "THINK":
                         self.replace()
                     self.log("stream_lost", attempt=attempt, cursor=self.cursor, phaseSeq=self.phase_seq)
+                    reason = str(error).rsplit(":", 1)[-1].strip()
+                    if reason in {"EVENT_HISTORY_OVERFLOW", "THINK_HISTORY_LOST", "SOURCE_OVERFLOW",
+                                  "SESSION_STOPPED"}:
+                        self.log("stream_terminal", phaseSeq=self.phase_seq, reason=reason)
+                        raise error
                     if attempt:
                         raise error
                 else:
@@ -376,8 +450,10 @@ class Runtime:
                         asyncio.shield(self.pending_input), self.settlement_timeout)
                     self.log("input_settled_after_stop", action=outcome)
                 except Exception as error:
-                    self.log("input_outcome_unknown_after_stop", reason=type(error).__name__)
+                    self.log("input_outcome_unknown_after_stop", reason=type(error).__name__,
+                             actionId=getattr(error, "action_id", None))
             try:
-                await asyncio.to_thread(self.transport.stop)
+                stopped = await asyncio.to_thread(self.transport.stop)
+                self.log("session_stopped", summary=stopped)
             except Exception as error:
                 self.log("session_stop_unconfirmed", reason=type(error).__name__)

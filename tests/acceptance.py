@@ -551,16 +551,45 @@ class Trial:
         with self.display() as display:
             first = self.launch(display)
             cursor = first[0]["interactionRevisionAtSnapshot"]
-            with self.stream(display, first, seconds=90):
+            def consume(stream):
+                try:
+                    for metadata, _ in stream:
+                        if metadata["eventRevision"] >= cursor + 33:
+                            return "READ_THROUGH", metadata["eventRevision"]
+                except RuntimeError as error:
+                    require(str(error).endswith("EVENT_HISTORY_OVERFLOW"), str(error))
+                    return "SERVICE_OVERFLOW", None
+                raise RuntimeError("Subscription ended without enough revisions or explicit history loss")
+
+            with self.stream(display, first, seconds=65) as stream, ThreadPoolExecutor(1) as worker:
                 seq = self.client.status(display)["phaseSeq"]
+                reader = worker.submit(consume, stream)
                 for step in range(1, 34):
+                    if reader.done():
+                        break
                     self.stimulate(display, "move")
                     wait_until(lambda: self.client.status(display)["interactionRevision"] >= cursor + step,
                                description=f"THINK overflow commit {step}")
-            wait_until(lambda: not self.client.status(display)["watching"],
-                       description="old subscriber disconnect")
-            with closing(self.client.subscribe(display, 3, cursor, phase_seq=seq)) as stream:
-                reject(lambda: next(stream), "EVENT_HISTORY_OVERFLOW")
+                mode, consumed = reader.result(timeout=25)
+                print_json(dict(overflowBeforeClosing=self.client.status(display),
+                                readerOutcome=mode, hostConsumedThrough=consumed,
+                                attemptedResumeRevision=cursor))
+            disconnected = time.monotonic()
+            if mode == "READ_THROUGH":
+                wait_until(lambda: not self.client.status(display)["watching"], seconds=1,
+                           description="old subscriber disconnect")
+                cutoff = time.monotonic()
+                ready = self.client.status(display)
+                require(ready["journalExpiredThrough"] > cursor and not ready["stopped"],
+                        "The attempted resume cursor was still present or the reconnect window expired")
+                with closing(self.client.subscribe(display, 1, cursor, phase_seq=seq)) as stream:
+                    reject(lambda: next(stream), "EVENT_HISTORY_OVERFLOW")
+                print_json(dict(resumeFromClosedSeconds=cutoff - disconnected, preResume=ready))
+            closed = self.client.status(display)
+            print_json(dict(overflowAfter=closed))
+            require(closed["deliveryHistory"]["lost"]
+                    and closed["deliveryHistory"]["lastThink"]["closure"] == "EVENT_HISTORY_OVERFLOW",
+                    "Overflow did not terminate the THINK obligation with a loss summary")
 
     def f10(self):
         for gate in (True, False):
@@ -814,8 +843,8 @@ def main():
         if props["ro.debuggable"] != "1":
             raise Blocked("ADB target is a stock user image. Patched userdebug Cuttlefish required")
         help_text = client.run("shell", "cmd", "display", "agentdisplay", "help")
-        if b"think|observe|stop" not in help_text:
-            raise Blocked("AgentDisplay Revision 3 phase commands are unavailable on this image")
+        if b"protocol=3" not in help_text or b"|replacement" not in help_text:
+            raise Blocked("AgentDisplay shell/frame protocol 3 is unavailable on this image")
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
         prerequisite_error = str(error)
     else:

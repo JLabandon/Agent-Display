@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime"))
-from agentdisplay import Client, PNG, PROTOCOL, read_frame, write_handle
+from agentdisplay import Client, InputCommandError, PNG, PROTOCOL, read_frame, write_handle
 
 
 def wire(metadata, image=b""):
@@ -33,14 +33,27 @@ class Transport(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_frame(io.BytesIO(struct.pack(">II", 2**20, 0)))
 
-    def test_reject_revision2_frames(self):
-        with self.assertRaisesRegex(ValueError, "Unsupported AgentDisplay protocol"):
-            read_frame(io.BytesIO(wire({"protocol": 1, "type": "READY"})))
+    def test_reject_earlier_frame_protocols(self):
+        for protocol in (1, 2):
+            with self.subTest(protocol=protocol):
+                with self.assertRaisesRegex(ValueError, "Unsupported AgentDisplay protocol"):
+                    read_frame(io.BytesIO(wire({"protocol": protocol, "type": "READY"})))
 
     def test_reject_wrong_dimensions(self):
         image = PNG + b"\0\0\0\rIHDR" + struct.pack(">II", 1, 1)
         with self.assertRaises(ValueError):
             read_frame(io.BytesIO(wire({"width": 720, "height": 1280}, image)))
+
+    def test_unknown_input_transport_error_keeps_request_id(self):
+        class Broken(Client):
+            def command(self, operation, handle, phase_seq, action_id, *arguments):
+                self.submitted = action_id
+                raise OSError("transport reset")
+
+        client = Broken("adb", "device")
+        with self.assertRaisesRegex(InputCommandError, "transport reset") as caught:
+            client.act({}, 1, 2, "source", phase_seq=2)
+        self.assertEqual(caught.exception.action_id, client.submitted)
 
     def test_reject_wrong_display_generation_and_serial(self):
         handle = {"displayId": 1, "generation": "A", "adbSerial": "first"}

@@ -74,9 +74,11 @@ public final class PhaseCheck {
         require(old.revision() < journal.revision());
         require(journal.after(0).size() == 2);
         require(journal.after(old.revision()).get(0).revision() == 2);
-        phase.sent(slowCaptureTicket, 1); // The superseded event may still have a terminal packet.
-        phase.sent(slowCaptureTicket, 2);
-        require(phase.resume(2, 2) == 2);
+        var history = new AgentDisplayHistory();
+        history.open(phase.seq(), 0, 0, 0, true);
+        history.endWrite(history.startWrite(1, 0), 1, true);
+        history.endWrite(history.startWrite(2, 0), 2, true);
+        require(history.resume(2, 2, 0) == 2);
     }
 
     private static void gateBoundaries() {
@@ -115,13 +117,15 @@ public final class PhaseCheck {
             phase.think(4, snapshot, snapshot, 0, true);
             require(phase.coveredAfter() == 0 && phase.baseline() == count);
             append(journal, phase);
-            require(phase.resume(2, 0) == count);
+            var history = new AgentDisplayHistory();
+            history.open(phase.seq(), count, count, 0, true);
+            require(history.resume(2, 0, journal.expiredThrough()) == count);
             require(journal.after(phase.baseline()).get(0).revision() == count + 1);
             System.out.printf("ACT changes=%d, Push grants=%d, coverage=(0,%d], next event=%d%n",
                     count, actPushGrants, snapshot, count + 1);
             if (count > 32) {
                 for (int i = 0; i < 33; i++) append(journal, phase);
-                reject("EVENT_HISTORY_OVERFLOW", () -> journal.after(phase.resume(5, count)));
+                reject("EVENT_HISTORY_OVERFLOW", () -> history.resume(5, count, journal.expiredThrough()));
                 System.out.println("THINK overflow detected");
             }
         }
@@ -139,7 +143,6 @@ public final class PhaseCheck {
         require(!phase.current(writing));
         phase.finishAct(action, "x", false);
         var pull = phase.pull(4, "x");
-        phase.sent(writing, 1);
         require(phase.current(pull) && !phase.current(writing));
     }
 
@@ -163,13 +166,15 @@ public final class PhaseCheck {
         var reconnect = connected();
         reconnect.think(1, 3, 3, 0, true);
         var ticket = reconnect.nextPush();
-        reconnect.sent(ticket, 4);
+        var history = new AgentDisplayHistory();
+        history.open(reconnect.seq(), 3, 3, 3, true);
+        history.endWrite(history.startWrite(4, 0), 4, true);
         reconnect.connect(false);
         require(reconnect.nextPush() == null);
         reject("PUSH_DISCONNECTED", () -> reconnect.admitAct(2));
         reconnect.connect(true);
-        require(reconnect.resume(2, 4) == 4);
-        reject("INVALID_PHASE_CURSOR", () -> reconnect.resume(2, 5));
+        require(history.resume(2, 4, 0) == 4);
+        reject("INVALID_PHASE_CURSOR", () -> history.resume(2, 5, 0));
     }
 
     private static void isolation() {
