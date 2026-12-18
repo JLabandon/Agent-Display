@@ -191,7 +191,7 @@ index a95dc9c9..be604311 100644
      /**
       * Display power mode off: used while blanking the screen.
 diff --git a/core/java/android/view/View.java b/core/java/android/view/View.java
-index 959a4f39..8b1b94c1 100644
+index 959a4f39..4d8ad6bf 100644
 --- a/core/java/android/view/View.java
 +++ b/core/java/android/view/View.java
 @@ -18668,6 +18668,16 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
@@ -226,7 +226,7 @@ index 959a4f39..8b1b94c1 100644
       */
      @RemotableViewMethod
      public void setRotation(float rotation) {
-+        if (mRenderNode.getRotation() != rotation) {
++        if (mRenderNode.getRotationZ() != rotation) {
 +            notifyAgentStructureChanged();
 +        }
          if (rotation != getRotation()) {
@@ -3332,7 +3332,7 @@ index 8931af7c..e1914b74 100644
      /**
       * Interface for accessibility features implemented by AccessibilityController inside
 diff --git a/services/core/java/com/android/server/wm/WindowManagerService.java b/services/core/java/com/android/server/wm/WindowManagerService.java
-index 686a2208..de1db713 100644
+index 686a2208..aa55c331 100644
 --- a/services/core/java/com/android/server/wm/WindowManagerService.java
 +++ b/services/core/java/com/android/server/wm/WindowManagerService.java
 @@ -8125,7 +8125,63 @@ public class WindowManagerService extends IWindowManager.Stub
@@ -3344,7 +3344,7 @@ index 686a2208..de1db713 100644
 +        final List<WindowManagerInternal.AgentWindow> windows = new ArrayList<>();
 +        final Region touchable = new Region();
 +        display.forAllWindows(window -> {
-+            if (!window.isVisible() || !window.hasSurface() || windows.size() > 16) {
++            if (!window.isVisible() || !window.mHasSurface || windows.size() > 16) {
 +                return;
 +            }
 +            window.getTouchableRegion(touchable);
@@ -3399,3 +3399,19 @@ index 686a2208..de1db713 100644
  
          @Override
          public AccessibilityControllerInternal getAccessibilityController() {
+diff --git a/core/java/android/view/WindowlessWindowManager.java b/core/java/android/view/WindowlessWindowManager.java
+--- a/core/java/android/view/WindowlessWindowManager.java
++++ b/core/java/android/view/WindowlessWindowManager.java
+@@ -717,6 +717,12 @@
+             @NonNull ImeTracker.Token statsToken) {
+     }
+ 
++    @Override
++    public void reportAgentViewStructure(IWindow window, long epoch, long sequence,
++            String structure, long sourceNs) {
++        // Embedded windows have no separate WindowState in WindowManagerService.
++    }
++
+     void setParentInterface(@Nullable ISurfaceControlViewHostParent parentInterface) {
+         IBinder oldInterface = mParentInterface == null ? null : mParentInterface.asBinder();
+         IBinder newInterface = parentInterface == null ? null : parentInterface.asBinder();
