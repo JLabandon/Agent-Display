@@ -30,7 +30,7 @@ def launch_ready(client, handle, extras):
     deadline = time.monotonic() + 3
     while client.status(handle)["windowCoverage"] != "NATIVE_VIEW":
         if time.monotonic() >= deadline:
-            raise RuntimeError("Fixture window enrollment did not complete")
+            raise RuntimeError("ENROLLMENT_TIMEOUT after 3s, expected NATIVE_VIEW")
         time.sleep(.1)
     frame = client.pull(handle)
     verified(frame)

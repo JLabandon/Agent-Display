@@ -323,10 +323,10 @@ index 959a4f39..4d8ad6bf 100644
              int oldX = mScrollX;
              int oldY = mScrollY;
 diff --git a/core/java/android/view/ViewRootImpl.java b/core/java/android/view/ViewRootImpl.java
-index fa1c190e..88be350e 100644
+index fa1c190e..b6ec5642 100644
 --- a/core/java/android/view/ViewRootImpl.java
 +++ b/core/java/android/view/ViewRootImpl.java
-@@ -2467,6 +2467,82 @@ public final class ViewRootImpl implements ViewParent,
+@@ -2467,6 +2467,86 @@ public final class ViewRootImpl implements ViewParent,
          mInsetsController.onControlsChanged(controls);
      }
  
@@ -391,6 +391,10 @@ index fa1c190e..88be350e 100644
 +        if (!digest.equals(mAgentLastStructure)) {
 +            mAgentLastStructure = digest;
 +            try {
++                if (tracing && mAgentStructureSequence == 0) {
++                    Trace.instant(Trace.TRACE_TAG_VIEW, "AgentDisplay#publish d="
++                            + mAgentWatchedDisplay + " e=" + mAgentStructureEpoch + " seq=1");
++                }
 +                mWindowSession.reportAgentViewStructure(mWindow, mAgentStructureEpoch,
 +                        ++mAgentStructureSequence, digest, mAgentStructureSourceNs);
 +            } catch (RemoteException ignored) {
@@ -409,7 +413,7 @@ index fa1c190e..88be350e 100644
      private final DisplayListener mDisplayListener = new DisplayListener() {
          @Override
          public void onDisplayChanged(int displayId) {
-@@ -2474,6 +2550,12 @@ public final class ViewRootImpl implements ViewParent,
+@@ -2474,6 +2554,12 @@ public final class ViewRootImpl implements ViewParent,
                  Slog.i(mTag, "Received onDisplayChanged - " + mView);
              }
              if (mView != null && mDisplay.getDisplayId() == displayId) {
@@ -422,7 +426,7 @@ index fa1c190e..88be350e 100644
                  final int oldDisplayState = mAttachInfo.mDisplayState;
                  final int newDisplayState = mDisplay.getState();
                  if (mExtraDisplayListenerLogging) {
-@@ -2531,6 +2613,12 @@ public final class ViewRootImpl implements ViewParent,
+@@ -2531,6 +2617,12 @@ public final class ViewRootImpl implements ViewParent,
  
          // Get new instance of display based on current display adjustments. It may be updated later
          // if moving between the displays also involved a configuration change.
@@ -435,7 +439,7 @@ index fa1c190e..88be350e 100644
          updateInternalDisplay(displayId, mView.getResources());
          mImeFocusController.onMovedToDisplay();
          mAttachInfo.mDisplayState = mDisplay.getState();
-@@ -2854,6 +2942,10 @@ public final class ViewRootImpl implements ViewParent,
+@@ -2854,6 +2946,10 @@ public final class ViewRootImpl implements ViewParent,
          if (mBlastBufferQueue != null) {
              mBlastBufferQueue.destroy();
          }
@@ -446,7 +450,7 @@ index fa1c190e..88be350e 100644
          mBlastBufferQueue = new BLASTBufferQueue(mTag, true /* updateDestinationFrame */);
          // If we create and destroy BBQ without recreating the SurfaceControl, we can end up
          // queuing buffers on multiple apply tokens causing out of order buffer submissions. We
-@@ -4291,6 +4383,7 @@ public final class ViewRootImpl implements ViewParent,
+@@ -4291,6 +4387,7 @@ public final class ViewRootImpl implements ViewParent,
                  || mAttachInfo.mRecomputeGlobalAttributes;
          if (didLayout) {
              performLayout(lp, mWidth, mHeight);
@@ -454,7 +458,7 @@ index fa1c190e..88be350e 100644
  
              // By this point all views have been sized and positioned
              // We can compute the transparent area
-@@ -5545,6 +5638,168 @@ public final class ViewRootImpl implements ViewParent,
+@@ -5545,6 +5642,168 @@ public final class ViewRootImpl implements ViewParent,
          });
      }
  
@@ -623,7 +627,7 @@ index fa1c190e..88be350e 100644
      private boolean performDraw(@Nullable SurfaceSyncGroup surfaceSyncGroup) {
          mLastPerformDrawSkippedReason = null;
          if (mAttachInfo.mDisplayState == Display.STATE_OFF && !mReportNextDraw) {
-@@ -5559,6 +5814,19 @@ public final class ViewRootImpl implements ViewParent,
+@@ -5559,6 +5818,19 @@ public final class ViewRootImpl implements ViewParent,
              return false;
          }
  
@@ -643,7 +647,7 @@ index fa1c190e..88be350e 100644
          if (mLastDrawScreenOff) {
              logAndTrace("Resumed drawing after screen turned on");
              mLastDrawScreenOff = false;
-@@ -5571,6 +5839,11 @@ public final class ViewRootImpl implements ViewParent,
+@@ -5571,6 +5843,11 @@ public final class ViewRootImpl implements ViewParent,
          Trace.traceBegin(Trace.TRACE_TAG_VIEW, "draw-" + mTag);
  
          addFrameCommitCallbackIfNeeded();
@@ -655,7 +659,7 @@ index fa1c190e..88be350e 100644
  
          boolean usingAsyncReport;
  
-@@ -10329,6 +10602,9 @@ public final class ViewRootImpl implements ViewParent,
+@@ -10329,6 +10606,9 @@ public final class ViewRootImpl implements ViewParent,
              mInsetsController.onControlsChanged(null);
  
              mAdded = false;
@@ -665,7 +669,7 @@ index fa1c190e..88be350e 100644
              AnimationHandler.removeRequestor(this);
          }
          handleSyncRequestWhenNoAsyncDraw(mActiveSurfaceSyncGroup, mHasPendingTransactions,
-@@ -12010,6 +12286,14 @@ public final class ViewRootImpl implements ViewParent,
+@@ -12010,6 +12290,14 @@ public final class ViewRootImpl implements ViewParent,
          @Override
          public void executeCommand(String command, String parameters, ParcelFileDescriptor out) {
              final ViewRootImpl viewAncestor = mViewAncestor.get();
@@ -680,6 +684,23 @@ index fa1c190e..88be350e 100644
              if (viewAncestor != null) {
                  final View view = viewAncestor.mView;
                  if (view != null) {
+diff --git a/core/java/android/view/WindowlessWindowManager.java b/core/java/android/view/WindowlessWindowManager.java
+index 410a0239..361d9355 100644
+--- a/core/java/android/view/WindowlessWindowManager.java
++++ b/core/java/android/view/WindowlessWindowManager.java
+@@ -717,6 +717,12 @@ public class WindowlessWindowManager implements IWindowSession {
+             @NonNull ImeTracker.Token statsToken) {
+     }
+ 
++    @Override
++    public void reportAgentViewStructure(IWindow window, long epoch, long sequence,
++            String structure, long sourceNs) {
++        // Embedded windows have no separate WindowState in WindowManagerService.
++    }
++
+     void setParentInterface(@Nullable ISurfaceControlViewHostParent parentInterface) {
+         IBinder oldInterface = mParentInterface == null ? null : mParentInterface.asBinder();
+         IBinder newInterface = parentInterface == null ? null : parentInterface.asBinder();
 diff --git a/core/java/android/window/ScreenCaptureInternal.java b/core/java/android/window/ScreenCaptureInternal.java
 index f8b74bba..23ba71c0 100644
 --- a/core/java/android/window/ScreenCaptureInternal.java
@@ -1360,10 +1381,10 @@ index 00000000..4abc6865
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayService.java b/services/core/java/com/android/server/display/AgentDisplayService.java
 new file mode 100644
-index 00000000..724c194a
+index 00000000..388f8964
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayService.java
-@@ -0,0 +1,1680 @@
+@@ -0,0 +1,1715 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -1521,6 +1542,7 @@ index 00000000..724c194a
 +        long sourceCallbacks;
 +        long widgetCallbacks;
 +        long watchRequests;
++        boolean pulled;
 +        final Map<String, ObservationRef> observations = new java.util.LinkedHashMap<>();
 +        final java.util.LinkedHashSet<String> actions = new java.util.LinkedHashSet<>();
 +        volatile boolean closed;
@@ -1639,7 +1661,10 @@ index 00000000..724c194a
 +                        next -> windowKey(next).equals(windowKey(window))
 +                                && permittedWindow(session, next))) {
 +                    final var source = session.widgets.remove(windowKey(window));
-+                    if (source != null) removed.add(new Enrollment(window, source));
++                    if (source != null) {
++                        source.retire();
++                        removed.add(new Enrollment(window, source));
++                    }
 +                }
 +            }
 +            session.windows = windows;
@@ -1686,22 +1711,25 @@ index 00000000..724c194a
 +                        + session.logicalId + " e=" + source.epoch + " generation=" + session.generation);
 +            }
 +            final String reply = query(window, session, "watch", source.epoch, deadline(500));
-+            synchronized (session) {
-+                if (session.widgets.get(windowKey(window)) != source) return;
-+                if (reply.equals("WATCHING:" + source.epoch + ":1")) {
-+                    source.acknowledge(source.epoch, 1);
-+                    session.notifyAll();
-+                } else {
-+                    session.lastError = "ENROLLMENT_NOT_ACKNOWLEDGED";
-+                }
-+            }
++            watchResult(session, entry, reply.equals("WATCHING:" + source.epoch + ":1")
++                    ? "REPLIED" : "WINDOW_TIMEOUT".equals(reply) ? "TIMEOUT" : "NO_REPLY");
 +        } catch (Exception e) {
-+            synchronized (session) {
-+                if (session.widgets.get(windowKey(window)) == source) {
-+                    session.lastError = "ENROLLMENT_NOT_ACKNOWLEDGED";
-+                }
-+            }
++            if (watch) watchResult(session, entry, e.getClass().getSimpleName());
 +        }
++    }
++
++    private static void watchResult(Session session, Enrollment entry, String result) {
++        synchronized (session) {
++            if (session.closed || session.phase.stopped()
++                    || session.widgets.get(windowKey(entry.window)) != entry.source) return;
++            entry.source.pipe = result; // Diagnostic only. The ordered callback owns readiness.
++            enrollmentTrace(session, entry.source.epoch, "pipe=" + result);
++        }
++    }
++
++    private static void enrollmentTrace(Session session, long epoch, String detail) {
++        Trace.instant(Trace.TRACE_TAG_WINDOW_MANAGER, "AgentDisplay#watch d=" + session.logicalId
++                + " e=" + epoch + " " + detail + " g=" + session.generation);
 +    }
 +
 +    @Override
@@ -1712,7 +1740,9 @@ index 00000000..724c194a
 +        if (!digest.matches("WIDGET:[a-fA-F0-9]{64}")) digest = "UNKNOWN";
 +        synchronized (session) {
 +            final AgentDisplayWindowEpoch source = session.widgets.get(window);
-+            if (session.closed || source == null || session.sourceOverflow) return;
++            if (session.closed || session.phase.stopped() || source == null
++                    || session.sourceOverflow) return;
++            final boolean pending = source.stamp() == null;
 +            switch (source.receive(epoch, sequence, digest)) {
 +                case FIRST -> record(session, "WIDGET_BASELINE", sourceNs);
 +                case CHANGED -> record(session, "WIDGET", sourceNs);
@@ -1720,6 +1750,7 @@ index 00000000..724c194a
 +                case GAP -> sourceOverflow(session);
 +                case STALE -> { return; }
 +            }
++            if (pending) enrollmentTrace(session, epoch, "seq=" + sequence + " " + source.state());
 +            session.widgetCallbacks++;
 +        }
 +    }
@@ -2106,7 +2137,13 @@ index 00000000..724c194a
 +            result.put("activeDemandId", session.demand.activeId());
 +            result.put("windowCoverage", supported(session) ? "NATIVE_VIEW" : "UNKNOWN_OR_PARTIAL");
 +            final JSONArray epochs = new JSONArray();
-+            for (AgentDisplayWindowEpoch window : session.widgets.values()) epochs.put(window.epoch);
++            final JSONArray enrollment = new JSONArray();
++            for (AgentDisplayWindowEpoch window : session.widgets.values()) {
++                epochs.put(window.epoch);
++                enrollment.put(new JSONObject().put("epoch", window.epoch)
++                        .put("pipe", window.pipe).put("state", window.state()));
++            }
++            result.put("enrollment", enrollment);
 +            result.put("windowEpochs", epochs);
 +            result.put("lastFreshnessStatus", session.freshness);
 +            result.put("interactionRevision", session.journal.revision());
@@ -2224,6 +2261,7 @@ index 00000000..724c194a
 +        session.stopReason = reason;
 +        final String message = logScope(session, session.phase.seq()) + " stopped=" + reason;
 +        session.phase.stop();
++        session.widgets.values().forEach(AgentDisplayWindowEpoch::retire);
 +        session.notifyAll();
 +        BackgroundThread.getHandler().post(() -> Slog.i(TAG, message));
 +    }
@@ -2263,8 +2301,15 @@ index 00000000..724c194a
 +            synchronized (session) {
 +                validateSample(session, info, windows);
 +                source = session.widgets.get(key);
-+                if (source == null || source.stamp() == null) {
-+                    throw new IOException("STRUCTURE_UPDATE_PENDING");
++                if (source == null) throw new IOException("UNTRACKED_WINDOW");
++                while (source.stamp() == null) {
++                    validateSample(session, info, windows);
++                    if (session.phase.stopped() || session.widgets.get(key) != source) {
++                        throw new IOException("ENROLLMENT_RETIRED");
++                    }
++                    final long left = deadline - SystemClock.uptimeMillis();
++                    if (left <= 0) throw new IOException("ENROLLMENT_TIMEOUT_" + source.state());
++                    session.wait(left);
 +                }
 +            }
 +            final String[] reply = query(window, session, "barrier", source.epoch, deadline).split(":");
@@ -2327,8 +2372,13 @@ index 00000000..724c194a
 +            final StructPollfd poll = new StructPollfd();
 +            poll.fd = pipe[0].getFileDescriptor();
 +            poll.events = (short) (OsConstants.POLLIN | OsConstants.POLLHUP);
-+            final int budget = Math.min(remaining(deadline), "frame".equals(operation) ? 1200 : 200);
-+            if (Os.poll(new StructPollfd[] {poll}, budget) == 0) {
++            final boolean watch = "watch".equals(operation);
++            final int budget = watch ? remaining(deadline)
++                    : Math.min(remaining(deadline), "frame".equals(operation) ? 1200 : 200);
++            if (watch) enrollmentTrace(session, epoch, "budgetMs=" + budget);
++            final int polled = Os.poll(new StructPollfd[] {poll}, budget);
++            if (watch) enrollmentTrace(session, epoch, "poll=" + polled + " flags=" + poll.revents);
++            if (polled == 0) {
 +                return "WINDOW_TIMEOUT";
 +            }
 +            // The producer writes the complete message in one pipe write.
@@ -2480,6 +2530,12 @@ index 00000000..724c194a
 +                    attemptRecord.put("outcome", verified ? "VERIFIED" : "UNVERIFIED")
 +                            .put("endNs", SystemClock.elapsedRealtimeNanos());
 +                    metadata.put("captureSequence", ++session.nextCaptureSequence);
++                    if (verified && !ticket.push() && !session.pulled) {
++                        session.pulled = true;
++                        for (var source : session.widgets.values()) {
++                            enrollmentTrace(session, source.epoch, "firstPull");
++                        }
++                    }
 +                    session.freshness = verified ? "VERIFIED" : "UNVERIFIED";
 +                    session.lastError = verified ? "" : "CAPTURE_FRAME_OR_WIDGET_COVERAGE_REQUIRED";
 +                    session.observations.put(observationId, new ObservationRef(revision, verified, ticket.seq()));
@@ -3046,10 +3102,10 @@ index 00000000..724c194a
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java b/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java
 new file mode 100644
-index 00000000..079a6c64
+index 00000000..e306ebcb
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,55 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -3076,14 +3132,23 @@ index 00000000..079a6c64
 +    final long epoch;
 +    private long mSequence;
 +    private String mDigest;
-+    private boolean mAcknowledged;
++    private boolean mRetired;
++    String pipe = "PENDING";
++
++    void retire() { mRetired = true; }
++
++    String state() {
++        if (mRetired) return "RETIRED";
++        if (mSequence == 0) return "AWAITING_FIRST_CALLBACK";
++        return "UNKNOWN".equals(mDigest) ? "UNKNOWN_STRUCTURE" : "READY";
++    }
 +
 +    AgentDisplayWindowEpoch(long epoch) {
 +        this.epoch = epoch;
 +    }
 +
 +    Receipt receive(long epoch, long sequence, String digest) {
-+        if (this.epoch != epoch || sequence <= mSequence) return Receipt.STALE;
++        if (mRetired || this.epoch != epoch || sequence <= mSequence) return Receipt.STALE;
 +        if (sequence != mSequence + 1) return Receipt.GAP;
 +        final String previous = mDigest;
 +        mSequence = sequence;
@@ -3092,12 +3157,8 @@ index 00000000..079a6c64
 +        return digest.equals(previous) ? Receipt.REPEATED : Receipt.CHANGED;
 +    }
 +
-+    void acknowledge(long epoch, long firstSequence) {
-+        if (this.epoch == epoch && firstSequence == 1) mAcknowledged = true;
-+    }
-+
 +    Stamp stamp() {
-+        return mAcknowledged && mSequence > 0 ? new Stamp(epoch, mSequence, mDigest) : null;
++        return "READY".equals(state()) ? new Stamp(epoch, mSequence, mDigest) : null;
 +    }
 +}
 diff --git a/services/core/java/com/android/server/display/DisplayDeviceInfo.java b/services/core/java/com/android/server/display/DisplayDeviceInfo.java
@@ -3399,19 +3460,3 @@ index 686a2208..aa55c331 100644
  
          @Override
          public AccessibilityControllerInternal getAccessibilityController() {
-diff --git a/core/java/android/view/WindowlessWindowManager.java b/core/java/android/view/WindowlessWindowManager.java
---- a/core/java/android/view/WindowlessWindowManager.java
-+++ b/core/java/android/view/WindowlessWindowManager.java
-@@ -717,6 +717,12 @@
-             @NonNull ImeTracker.Token statsToken) {
-     }
- 
-+    @Override
-+    public void reportAgentViewStructure(IWindow window, long epoch, long sequence,
-+            String structure, long sourceNs) {
-+        // Embedded windows have no separate WindowState in WindowManagerService.
-+    }
-+
-     void setParentInterface(@Nullable ISurfaceControlViewHostParent parentInterface) {
-         IBinder oldInterface = mParentInterface == null ? null : mParentInterface.asBinder();
-         IBinder newInterface = parentInterface == null ? null : parentInterface.asBinder();

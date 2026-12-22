@@ -82,7 +82,7 @@ class Trial:
                             "--ei", "slot", str(slot), *extra)
         if strict:
             wait_until(lambda: self.client.status(display)["windowCoverage"] == "NATIVE_VIEW",
-                       seconds=3, description="widget enrollment")
+                       seconds=3, description="ENROLLMENT_TIMEOUT after 3s, expected NATIVE_VIEW")
         return self.pull(display, strict=strict)
 
     def launch_fixture(self, display, component, *extra):

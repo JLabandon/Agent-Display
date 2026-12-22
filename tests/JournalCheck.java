@@ -39,10 +39,23 @@ public final class JournalCheck {
         var source = new AgentDisplayWindowEpoch(7);
         require(source.stamp() == null);
         require(source.receive(7, 1, "A") == FIRST);
-        require(source.stamp() == null);
-        source.acknowledge(6, 1);
-        require(source.stamp() == null);
-        source.acknowledge(7, 1);
+        require(source.stamp() != null);
+        source.pipe = "TIMEOUT";
+        require(source.stamp() != null);
+        for (int delay : new int[] {0, 201, 501, 3001}) {
+            var late = new AgentDisplayWindowEpoch(9);
+            late.pipe = delay > 500 ? "TIMEOUT" : "REPLIED";
+            require(late.stamp() == null);
+            require(late.receive(9, 2, "A") == GAP);
+            if (delay >= 3000) late.retire();
+            require(late.receive(9, 1, "A") == (delay >= 3000 ? STALE : FIRST));
+            require((late.stamp() != null) == (delay < 3000));
+        }
+        var unknown = new AgentDisplayWindowEpoch(10);
+        require(unknown.receive(10, 1, "UNKNOWN") == FIRST && unknown.stamp() == null);
+        require(unknown.receive(10, 2, "A") == CHANGED && unknown.stamp() != null);
+        unknown.retire();
+        require(unknown.stamp() == null && unknown.receive(10, 3, "B") == STALE);
         var captureStart = source.stamp();
         require(source.receive(7, 3, "A") == GAP);
         require(source.stamp().equals(captureStart));
@@ -55,7 +68,7 @@ public final class JournalCheck {
         require(source.receive(7, 4, "A") == REPEATED);
         var restarted = new AgentDisplayWindowEpoch(8);
         require(restarted.receive(7, 5, "old window") == STALE);
-        restarted.acknowledge(8, 1);
+        restarted.pipe = "REPLIED";
         require(restarted.stamp() == null);
         require(restarted.receive(8, 1, "new window") == FIRST);
         require(restarted.stamp().epoch() == 8);
