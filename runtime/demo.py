@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Drive the native fixture with a real asynchronous offline planner."""
 import argparse
+import policy
 import asyncio
 import contextlib
 import os
@@ -144,11 +145,15 @@ def main():
     parser.add_argument("--think", type=float)
     parser.add_argument("--late-planner", action="store_true")
     parser.add_argument("--timeout", type=float, help="Overall Runtime deadline in seconds")
+    policy.options(parser)
     args = parser.parse_args()
+    if args.policy == "pull-only" and args.mode != "loop":
+        parser.error("Use --mode loop with --policy pull-only")
     think = args.think if args.think is not None else 8.0 if args.mode != "loop" else 4.0
     if think <= 0:
         parser.error("--think must be positive")
-    client = Client(args.adb, args.serial)
+    client = Client(args.adb, args.serial, policy.selected(args))
+    print_json(client.policy.describe())
     if args.timeout is not None and not 0 < args.timeout <= 120:
         parser.error("--timeout must be in (0, 120]")
     handle = client.create()

@@ -14,6 +14,31 @@ class Plan:
     payload: tuple
 
 
+class History:
+    """Commit the local cursor only at planner entry. Frames carry a replayable tail."""
+
+    def __init__(self):
+        self.scope = None
+        self.cursor = 0
+
+    def deliver(self, frame):
+        metadata, image = frame
+        scope = (metadata.get("generation"), metadata.get("displayId"))
+        if self.scope is not None and scope != self.scope:
+            raise ValueError("Cross-session history")
+        tail = metadata.get("history", [])
+        high = metadata.get("messageWatermark", 0)
+        floor = metadata.get("historyEvicted", 0)
+        if (not 0 <= floor <= high or high < self.cursor or high - floor != len(tail)
+                or any(item["id"] != i for i, item in enumerate(tail, floor + 1))):
+            raise ValueError("Invalid history range")
+        messages = [dict(item, historical=True) for item in tail if item["id"] > self.cursor]
+        result = dict(metadata, messages=messages, missedHistory=max(0, floor - self.cursor))
+        result.pop("history", None)
+        self.scope, self.cursor = scope, high
+        return result, image
+
+
 class Runtime:
     def __init__(self, transport, planner, record, *, cancel_planner=True,
                  settlement_timeout=20, clock=time.monotonic):
@@ -21,6 +46,7 @@ class Runtime:
         self.cancel_planner = cancel_planner
         self.settlement_timeout = settlement_timeout
         self.clock = clock
+        self.history = History()
         self.inbox = asyncio.Queue(maxsize=64)
         self.tasks = set()
         self.plans = {}
@@ -90,7 +116,12 @@ class Runtime:
     async def plan(self, epoch, phase_seq, frame):
         observation = frame[0]["observationId"]
         try:
+            if epoch != self.epoch or phase_seq != self.phase_seq:
+                return
+            frame = self.history.deliver(frame)
             self.log("planner_started", epoch=epoch, phaseSeq=phase_seq, observationId=observation,
+                     messageIds=[item["id"] for item in frame[0]["messages"]],
+                     watermark=self.history.cursor, missedHistory=frame[0]["missedHistory"],
                      revision=frame[0]["interactionRevisionAtSnapshot"])
             decision = tuple(await self.planner(epoch, frame))
             if len(decision) == 2 and not isinstance(decision[0], str):
@@ -265,7 +296,7 @@ class Runtime:
                         await self.start_think(subscribe)
                     elif status == "STALE_OBSERVATION":
                         revision = max(self.head, value["interactionRevisionAtGate"])
-                        if subscribe:
+                        if subscribe and value.get("gateReason") != "UNPROVEN_ROUTE":
                             if (self.current and self.current[0]["interactionRevisionAtSnapshot"] >= revision
                                     and self.current[0]["observationId"] != value["sourceObservationId"]):
                                 continue
@@ -277,8 +308,8 @@ class Runtime:
                             observed = await self.device_call(self.transport.observe, self.phase_seq)
                             frame = await self.take_observation(observed)
                             if not self.accept(frame):
-                                raise RuntimeError("Pull-only observation lacks current evidence")
-                            await self.start_think(False)
+                                raise RuntimeError("Refresh observation lacks current evidence")
+                            await self.start_think(subscribe)
                     else:
                         self.log("terminal_input", outcome=status, actionId=value.get("actionId"))
                         raise RuntimeError("Input failed: " + status)

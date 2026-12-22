@@ -14,6 +14,7 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "runtime"))
+import policy
 from agentdisplay import Client, print_json, save_frame
 from demo import COMPONENT, FIXTURE, fixture_events, run
 from fixture_pixels import decode, state_code, target_center
@@ -827,12 +828,14 @@ def main():
                         default="move")
     parser.add_argument("--displays", type=int, choices=(2, 4), default=2)
     parser.add_argument("--trace-processor")
+    policy.options(parser)
     args = parser.parse_args()
     if args.repeat < 1 or args.cycles < 1 or args.think <= 0:
         parser.error("Repetitions, cycles, and Think must be positive")
 
     args.out.mkdir(parents=True, exist_ok=False)
-    client = Client(args.adb, args.serial)
+    client = Client(args.adb, args.serial, policy.selected(args))
+    print_json(client.policy.describe())
     prerequisite_error = None
     try:
         props = {key: client.run("shell", "getprop", key).decode().strip() for key in
@@ -840,13 +843,13 @@ def main():
         if props["ro.debuggable"] != "1":
             raise Blocked("ADB target is a stock user image. Patched userdebug Cuttlefish required")
         help_text = client.run("shell", "cmd", "display", "agentdisplay", "help")
-        if b"protocol=4" not in help_text:
-            raise Blocked("AgentDisplay shell/frame protocol 4 is unavailable on this image")
+        if b"protocol=5" not in help_text:
+            raise Blocked("AgentDisplay shell/frame protocol 5 is unavailable on this image")
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
         prerequisite_error = str(error)
     else:
         prerequisite_error = None
-    environment = {"serial": args.serial, "scene": args.scene, "thinkSeconds": args.think,
+    environment = {"config": client.policy.describe(), "serial": args.serial, "scene": args.scene, "thinkSeconds": args.think,
                    "cycles": args.cycles, "change": args.change}
     environment.update(locals().get("props", {}))
     (args.out / "environment.json").write_text(json.dumps(environment, indent=2) + "\n")

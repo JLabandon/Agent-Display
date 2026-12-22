@@ -14,8 +14,10 @@ import tempfile
 import time
 import uuid
 
+import policy
+
 PNG = b"\x89PNG\r\n\x1a\n"
-PROTOCOL = 4
+PROTOCOL = 5
 MAX_META = 64 * 1024
 MAX_PNG = 16 * 1024 * 1024
 COMPONENT = re.compile(r"[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+\Z")
@@ -47,6 +49,8 @@ def decode_frame(metadata_bytes, image):
     if not isinstance(metadata, dict) or metadata.get("protocol") != PROTOCOL:
         raise ValueError("Unsupported AgentDisplay protocol")
     if image:
+        if not {"history", "messageWatermark", "historyEvicted", "factSequence"} <= metadata.keys():
+            raise ValueError("Protocol 5 history missing")
         if len(image) < 24 or not image.startswith(PNG) or image[12:16] != b"IHDR":
             raise ValueError("Invalid AgentDisplay PNG")
         if struct.unpack(">II", image[16:24]) != (metadata["width"], metadata["height"]):
@@ -72,7 +76,8 @@ class InputCommandError(RuntimeError):
 
 
 class Client:
-    def __init__(self, adb, serial):
+    def __init__(self, adb, serial, config=None):
+        self.policy = config or policy.Policy()
         self.adb = [adb, "-s", serial]
         self.serial = serial
 
@@ -94,13 +99,19 @@ class Client:
                      str(width), str(height), str(density), str(int(gate)), str(int(suspend))]
         if control_hz is not None:
             arguments.append(str(control_hz))
+        help_text = self.run("shell", "cmd", "display", "agentdisplay", "help")
+        if f"protocol={PROTOCOL}".encode() not in help_text.split():
+            raise RuntimeError("AgentDisplay protocol 5 required, check the guest image")
+        arguments.extend((self.policy.wire, str(self.policy.capacity)))
         handle = json.loads(self.run("shell", *arguments))
-        if handle.get("protocol") != PROTOCOL:
+        if (handle.get("protocol") != PROTOCOL or handle.get("rules") != self.policy.wire
+                or handle.get("capacity") != self.policy.capacity):
             # Release the newly allocated display even if the patched guest uses an older protocol.
             handle["adbSerial"] = self.serial
             self.release(handle)
-            raise RuntimeError("AgentDisplay shell/frame protocol 4 required")
+            raise RuntimeError("AgentDisplay protocol 5 policy mismatch")
         handle["adbSerial"] = self.serial
+        handle["config"] = self.policy.describe()
         return handle
 
     def arguments(self, operation, handle, *args):
@@ -153,6 +164,8 @@ class Client:
         return metadata
 
     def think(self, handle, observation, *, push):
+        if push and not handle.get("config", {}).get("pushAllowed", True):
+            raise ValueError("Pull-only session cannot subscribe to Push")
         return self.phase_command(handle, "think", observation["phaseSeq"], observation["observationId"],
                                   observation["interactionRevisionAtSnapshot"], int(push))
 
@@ -270,6 +283,10 @@ def save_frame(frame, directory):
         with path.open("xb") as file:
             file.write(png)
         metadata = {**metadata, "imagePath": str(path)}
+    if "history" in metadata:
+        metadata = {**metadata, "history": [
+            {**{k: v for k, v in item.items() if k != "text"}, "length": len(item["text"])}
+            for item in metadata["history"]]}
     return metadata
 
 
@@ -284,6 +301,7 @@ def main():
     parser.add_argument("--adb", default=os.environ.get("ADB", "adb"))
     parser.add_argument("--serial", required=True)
     parser.add_argument("--handle", type=Path, required=True)
+    policy.options(parser)
     commands = parser.add_subparsers(dest="command", required=True)
     create = commands.add_parser("create")
     create.add_argument("--width", type=int, default=720)
@@ -329,7 +347,7 @@ def main():
     subscribe.add_argument("--output", type=Path, required=True)
     opts = parser.parse_args()
 
-    client = Client(opts.adb, opts.serial)
+    client = Client(opts.adb, opts.serial, policy.selected(opts))
     if opts.command == "create":
         handle = client.create(opts.width, opts.height, opts.density,
                                gate=not opts.ungated, suspend=not opts.always_draw,

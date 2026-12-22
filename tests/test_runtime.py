@@ -12,7 +12,8 @@ from agentdisplay import Client, InputCommandError, PNG, PROTOCOL, read_frame, w
 
 
 def wire(metadata, image=b""):
-    body = json.dumps({"protocol": PROTOCOL, **metadata}).encode()
+    body = json.dumps({"protocol": PROTOCOL, "messageWatermark": 0, "historyEvicted": 0,
+                       "history": [], "factSequence": 0, **metadata}).encode()
     return struct.pack(">II", len(body), len(image)) + body + image
 
 
@@ -34,7 +35,7 @@ class Transport(unittest.TestCase):
             read_frame(io.BytesIO(struct.pack(">II", 2**20, 0)))
 
     def test_reject_earlier_frame_protocols(self):
-        for protocol in (1, 2, 3):
+        for protocol in (1, 2, 3, 4):
             with self.subTest(protocol=protocol):
                 with self.assertRaisesRegex(ValueError, "Unsupported AgentDisplay protocol"):
                     read_frame(io.BytesIO(wire({"protocol": protocol, "type": "READY"})))

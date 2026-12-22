@@ -39,6 +39,52 @@ public class Workload extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private FrameLayout root;
     private View button;
+    private View alternative;
+    private android.widget.TextView feedback;
+    private android.app.Dialog overlay;
+    private boolean delayUsed;
+
+    private void feedback(String value) {
+        feedback.setText(value);
+        feedback.setBackgroundColor(value.isEmpty() ? Color.TRANSPARENT : Color.rgb(249, 115, 22));
+        feedback.invalidate();
+        advance(value.isEmpty() ? "message_hide" : "message_show", value.length());
+    }
+
+    private void overlay(boolean passthrough, boolean temporary) {
+        overlay = new android.app.Dialog(this);
+        overlay.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        View surface = new View(this);
+        if (passthrough) {
+            overlay.getWindow().addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                    | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+            overlay.getWindow().clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            surface.setBackgroundColor(Color.BLUE);
+        } else {
+            surface.setBackgroundColor(Color.rgb(34, 168, 84));
+            surface.setOnClickListener(v -> {
+                advance("popup_ack", 1);
+                overlay.dismiss();
+            });
+        }
+        overlay.setContentView(surface);
+        overlay.getWindow().setWindowAnimations(0);
+        overlay.setOnDismissListener(dialog -> advance("modal_closed", 1));
+        overlay.getWindow().setLayout(420, 260);
+        overlay.show();
+        event("modal_open", 1);
+        if (temporary) handler.postDelayed(overlay::dismiss, 1600);
+    }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        if (feedback != null && getIntent().getBooleanExtra("act_message", false)
+                && event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            getIntent().removeExtra("act_message");
+            feedback("notice-" + slot);
+            handler.postDelayed(() -> feedback(""), 240);
+        }
+        return super.dispatchTouchEvent(event);
+    }
     private Oracle oracle;
     private LinearLayout inserted;
     private EditText editor;
@@ -119,7 +165,23 @@ public class Workload extends Activity {
         if (getIntent().getBooleanExtra("secure", false)) {
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         }
-        root = new FrameLayout(this);
+        root = new FrameLayout(this) {
+            @Override public android.view.accessibility.AccessibilityNodeProvider getAccessibilityNodeProvider() {
+                int delay = getIntent().getIntExtra("watch_delay", 0);
+                if (delay > 0 && !delayUsed) {
+                    for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+                        if (frame.getClassName().equals("android.view.AgentDisplayViewState")) {
+                            delayUsed = true;
+                            event("delay_begin", delay);
+                            SystemClock.sleep(Math.min(delay, 900));
+                            event("delay_end", delay);
+                            break;
+                        }
+                    }
+                }
+                return super.getAccessibilityNodeProvider();
+            }
+        };
         root.setBackgroundColor(0xffd4e8ff);
         button = new View(this);
         button.setContentDescription("Fixture target");
@@ -135,6 +197,17 @@ public class Workload extends Activity {
             wrongTarget.setOnClickListener(view -> advance("wrong_target_ack", 1));
             root.addView(wrongTarget, new FrameLayout.LayoutParams(340, 170, Gravity.CENTER));
             root.addView(button, new FrameLayout.LayoutParams(340, 170, Gravity.CENTER));
+        }
+        if (getIntent().getBooleanExtra("facts", false)) {
+            feedback = new android.widget.TextView(this);
+            feedback.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            feedback.setTextColor(Color.BLACK);
+            root.addView(feedback, new FrameLayout.LayoutParams(400, 100, Gravity.BOTTOM));
+            alternative = new View(this);
+            alternative.setVisibility(View.GONE);
+            alternative.setBackgroundColor(Color.rgb(34, 168, 84));
+            alternative.setOnClickListener(v -> advance("tap_ack", ++ack));
+            root.addView(alternative, new FrameLayout.LayoutParams(200, 110, Gravity.TOP | Gravity.END));
         }
         oracle = new Oracle();
         FrameLayout.LayoutParams oracleLayout = new FrameLayout.LayoutParams(172, 16);
@@ -179,6 +252,12 @@ public class Workload extends Activity {
     private void change(String kind) {
         changed = !changed;
         switch (kind) {
+            case "notice": feedback("notice-" + slot); return;
+            case "hide": feedback(""); return;
+            case "modal": overlay(false, false); return;
+            case "temporary": overlay(false, true); return;
+            case "pass": overlay(true, false); return;
+            case "paint": root.setBackgroundColor(Color.LTGRAY); break;
             case "move":
                 button.setTranslationY(changed ? 180 : 0);
                 break;
@@ -193,10 +272,12 @@ public class Workload extends Activity {
                 changed = false;
                 break;
             case "disable":
+                if (alternative != null) alternative.setVisibility(changed ? View.VISIBLE : View.GONE);
                 button.setEnabled(!changed);
                 button.setBackgroundColor(changed ? Color.GRAY : Color.rgb(34, 168, 84));
                 break;
             case "remove":
+                if (alternative != null) alternative.setVisibility(changed ? View.VISIBLE : View.GONE);
                 button.setVisibility(changed ? View.GONE : View.VISIBLE);
                 break;
             case "popup":
@@ -342,6 +423,7 @@ public class Workload extends Activity {
         handler.removeCallbacksAndMessages(null);
         Main.record("workloadStop", ticks);
         event("stop", ticks);
+        if (overlay != null) overlay.dismiss();
         super.onStop();
     }
 }

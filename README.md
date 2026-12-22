@@ -90,7 +90,7 @@ Android continues to manage application, window, and process lifecycle. The disp
 
 OBSERVE only admits explicit Pull. THINK alone admits new Push demand. ACT continues the admitted input sequence and records structural changes, including scroll updates. A subsequent Pull can cover ACT history that rotated out of the bounded journal. Each eligible THINK event gets its own revision and outcome, including `SUPERSEDED` when a historical image is no longer reproducible. If an unread range expires, the service stops the session and records that range. The diagnostic `journal` command lists retained events.
 
-This checkout uses shell and frame **protocol 4**. Upgrade the host client and guest together. The Runtime waits on the same subscription for a confirmed newer revision and uses the configured task deadline (`--timeout`). Guest capture and writes have their own bounded deadlines. Unverified images are available for diagnostics. The Runtime and the service require verified evidence for planning and input, including in the revision-gate-off experiment. Partial or unknown input terminates the run with its action ID when available.
+This checkout uses shell and frame **protocol 5**. Upgrade the host client and guest together. The Runtime waits on the same subscription for a confirmed newer revision and uses the configured task deadline (`--timeout`). Guest capture and writes have their own bounded deadlines. Unverified images are available for diagnostics. The Runtime and the service require verified evidence for planning and input, including in the revision-gate-off experiment. Partial or unknown input terminates the run with its action ID when available.
 
 ## Run device checks
 
@@ -111,18 +111,40 @@ Each attempt preserves its own event records and available PNGs and traces. Use 
 
 F03 checks swipe, text, and popup input. F09 checks covered ACT history, the loss of events after a Pull baseline, and termination without replay. F10 exercises the stale-input gate and two-round demo. F13 checks simultaneous displays in different phases. F09 also verifies that the default phase policy rejects concurrent Pull during THINK.
 
-For a later device comparison, run the same workload, seed, input sequence, and planner timings with an explicitly selected continuous-Push research control. That control would share the gate, journal monitoring, and observation producer, with only Push eligibility changed. It is pending. The Revision 2 commit describes the previous continuous-subscription behavior and can help construct the control; its raw results are historical. Compare phase counters, actual trace events, acknowledged input, and post-action Pull latency within matched runs.
+### Session policies
+
+Use Python 3.10+ and the matching guest. Commit `62a9839` contains the protocol 4 client.
+The first ordered valid View callback establishes enrollment. The 500 ms pipe wait is diagnostic.
+Select a policy on creation. Each run records its effective mapping, capacity and SHA-256.
+
+```bash
+python3 runtime/demo.py --serial "$DEVICE_SERIAL" --policy legacy --mode push --out legacy
+python3 runtime/demo.py --serial "$DEVICE_SERIAL" --policy selective --mode push --late-planner --out selective
+python3 runtime/demo.py --serial "$DEVICE_SERIAL" --policy pull-only --mode loop --out pull
+python3 tests/revision.py --serial "$DEVICE_SERIAL" --cases R1 R2 R3 R4 R5 R6 R7 R8 --out revision
+```
+
+Legacy tracks raw structural changes. Pull-only keeps the same gate without subscribing.
+Selective triggers on BLOCKED, LOST and MOVED. ADDED and MESSAGE are historical by default.
+Use `--rule ADDED=immediate` or `--rule MESSAGE=ignore` with selective.
+The history tail holds 16 items by default (`--capacity 1..32`). Planner entry advances a
+session cursor. An eviction gap appears as `missedHistory`. Historical entries are never actions.
+Live text is limited to 96 UTF-16 units from eligible non-editable native live regions.
+Keep PNGs and synthetic test evidence private. Input equivalence after a deferred change
+requires an unambiguous hit on the same clickable View at the submitted point.
+A failed equivalence check requests a fresh Pull. Center sampling has limited coverage
+for custom dispatch, transformed controls and recycled lists.
 
 ### First patched-image acceptance
 
-1. Build the pinned baseline and patched images in separate output directories. Retain the resolved manifest, Soong compiler output for Java, AIDL, JNI, and SurfaceFlinger C++, and the image hashes. Boot the patched image on a host with KVM and confirm `sys.boot_completed=1`, `ro.debuggable=1`, and `protocol=4` in `cmd display agentdisplay help`.
+1. Build the pinned baseline and patched images in separate output directories. Retain the resolved manifest, Soong compiler output for Java, AIDL, JNI, and SurfaceFlinger C++, and the image hashes. Boot the patched image on a host with KVM and confirm `sys.boot_completed=1`, `ro.debuggable=1`, and `protocol=5` in `cmd display agentdisplay help`.
 2. Install the fixture. Run F01 for display creation, verified capture and a real input acknowledgment. Run `--mode loop` for a single correlated Pull and action, then `--mode phases --late-planner` for two rounds across one subscription.
 3. Run `--cases F03 F05 F06 F07 F08 F09 F10 F13` with the trace processor. Keep the phase counters, event outcomes, stop reason, raw fixture ACKs, and trace before moving on to F01–F14. For F09, report the covered ACT range and the separate expired range required by an old Pull baseline.
 4. Save the guest log with `adb -s "$DEVICE_SERIAL" logcat -d -s AgentDisplay:I` and the host demo JSON lines. Pair `phaseSeq`, revision, observation ID, and action ID within each display generation. Report host and guest timestamps in their respective clock domains.
 
 ## Observation and input evidence
 
-A stable ViewRoot snapshot at a draw or handler boundary can advance a window's enrollment epoch and structure sequence. A capture checks window population, structure sequence, BLAST producer identity, and display configuration before and after the actual SurfaceFlinger screenshot. The screenshot evidence includes the captured layer's frame bound and a completed fence. A layout or app-side report still in flight can lead to an explicit retry or failure. Mutations that begin and end within one application commit can be indistinguishable from the unchanged state. Overlapped layers, independent producers, or unknown widget coverage can leave a capture unverified.
+A window enrollment assigns an epoch. Stable ViewRoot snapshots advance its sequence. A capture checks window population, structure sequence, BLAST producer identity, and display configuration before and after the actual SurfaceFlinger screenshot. The screenshot evidence includes the captured layer's frame bound and a completed fence. A layout or app-side report still in flight can lead to an explicit retry or failure. Mutations that begin and end within one application commit can be indistinguishable from the unchanged state. Overlapped layers, independent producers, or unknown widget coverage can leave a capture unverified.
 
 New input is admitted against the observed revision. Once submitted, a motion or key sequence can continue across widget changes. Closing the display or changing its configuration or permitted window scope can end input early. Dispatch completion, partial input, unknown outcomes, and fixture acknowledgment are recorded independently.
 
