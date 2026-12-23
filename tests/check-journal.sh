@@ -13,8 +13,9 @@ trap 'rm -rf "$out"' EXIT
     "$base/services/core/java/com/android/server/display/AgentDisplayPhase.java" \
     "$base/services/core/java/com/android/server/display/AgentDisplayDemand.java" \
     "$root/tests/JournalCheck.java" "$root/tests/PhaseCheck.java" \
-    "$root/tests/DemandCheck.java" "$root/tests/FactsCheck.java"
+    "$root/tests/DemandCheck.java" "$root/tests/FactsCheck.java" "$root/tests/CaptureHistoryCheck.java"
 "$jdk/bin/java" -cp "$out" com.android.server.display.JournalCheck
 "$jdk/bin/java" -cp "$out" com.android.server.display.PhaseCheck
 "$jdk/bin/java" -cp "$out" com.android.server.display.DemandCheck
 "$jdk/bin/java" -cp "$out" com.android.server.display.FactsCheck
+"$jdk/bin/java" -cp "$out" com.android.server.display.CaptureHistoryCheck | python3 "$root/tests/capture_history.py"

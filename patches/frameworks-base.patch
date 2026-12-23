@@ -1,9 +1,9 @@
 diff --git a/core/java/android/view/AgentDisplayViewState.java b/core/java/android/view/AgentDisplayViewState.java
 new file mode 100644
-index 00000000..c28c49ee
+index 00000000..50af3336
 --- /dev/null
 +++ b/core/java/android/view/AgentDisplayViewState.java
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,161 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -96,9 +96,9 @@ index 00000000..c28c49ee
 +            final MessageDigest digest = MessageDigest.getInstance("SHA-256");
 +            final JSONArray targets = new JSONArray();
 +            final JSONArray messages = new JSONArray();
-+            if (!walk(root, "0", digest, new Rect(), new int[] {MAX_NODES}, 0, targets, messages)) {
-+                return "UNSUPPORTED";
-+            }
++            final Coverage coverage = walk(root, "0", digest, new Rect(),
++                    new int[] {MAX_NODES}, 0, targets, messages);
++            if (coverage != Coverage.COMPLETE) return coverage.name();
 +            final String hash = "WIDGET:" + com.android.internal.util.HexDump.toHexString(digest.digest());
 +            final String data = new JSONArray().put(hash).put(targets).put(messages).toString();
 +            return data.length() <= 16384 ? data : "UNKNOWN";
@@ -107,22 +107,24 @@ index 00000000..c28c49ee
 +        }
 +    }
 +
-+    private static boolean walk(View view, String path, MessageDigest digest, Rect rect,
++    private enum Coverage { COMPLETE, UNSUPPORTED, UNKNOWN }
++
++    private static Coverage walk(View view, String path, MessageDigest digest, Rect rect,
 +            int[] budget, int depth, JSONArray targets, JSONArray messages) {
-+        if (--budget[0] < 0 || depth >= MAX_DEPTH || view instanceof SurfaceView
-+                || view instanceof TextureView || view instanceof WebView
++        if (--budget[0] < 0 || depth >= MAX_DEPTH) return Coverage.UNKNOWN;
++        if (view instanceof SurfaceView || view instanceof TextureView || view instanceof WebView
 +                || view.getAccessibilityNodeProvider() != null) {
-+            return false;
++            return Coverage.UNSUPPORTED;
 +        }
 +        if (view.getVisibility() != View.VISIBLE || view.getAlpha() == 0) {
-+            return true;
++            return Coverage.COMPLETE;
 +        }
 +        final boolean actionable = view.isClickable() || view.isLongClickable()
 +                || view.isFocusable() || view.isContextClickable() || view.hasAgentTouchListener();
-+        if (view instanceof android.widget.AdapterView<?>) return false;
++        if (view instanceof android.widget.AdapterView<?>) return Coverage.UNSUPPORTED;
 +        if (view instanceof ViewGroup) {
 +            for (Class<?> cls = view.getClass(); cls != null; cls = cls.getSuperclass()) {
-+                if (cls.getName().endsWith("RecyclerView")) return false;
++                if (cls.getName().endsWith("RecyclerView")) return Coverage.UNSUPPORTED;
 +            }
 +        }
 +        if (view instanceof TextView label
@@ -132,7 +134,7 @@ index 00000000..c28c49ee
 +                && label.getTransformationMethod() == null && view.getGlobalVisibleRect(rect)) {
 +            final CharSequence text = label.getText();
 +            if (text != null && text.length() > 0) {
-+                if (messages.length() >= 16) return false;
++                if (messages.length() >= 16) return Coverage.UNKNOWN;
 +                int end = Math.min(96, text.length());
 +                if (Character.isHighSurrogate(text.charAt(end - 1))) end--;
 +                if (end > 0) messages.put(new JSONArray().put(view.getAccessibilityViewId())
@@ -140,7 +142,7 @@ index 00000000..c28c49ee
 +            }
 +        }
 +        if (actionable && view.getGlobalVisibleRect(rect)) {
-+            if (targets.length() >= 256) return false;
++            if (targets.length() >= 256) return Coverage.UNKNOWN;
 +            final int actions = (view.isClickable() ? 1 : 0) | (view.isLongClickable() ? 2 : 0)
 +                    | (view.isContextClickable() ? 4 : 0) | (view.hasAgentTouchListener() ? 8 : 0)
 +                    | (view.isFocusable() ? 16 : 0);
@@ -155,12 +157,12 @@ index 00000000..c28c49ee
 +        }
 +        if (view instanceof ViewGroup group) {
 +            for (int i = 0; i < group.getChildCount(); i++) {
-+                if (!walk(group.getChildAt(i), path + "." + i, digest, rect, budget, depth + 1, targets, messages)) {
-+                    return false;
-+                }
++                final Coverage child = walk(group.getChildAt(i), path + "." + i,
++                        digest, rect, budget, depth + 1, targets, messages);
++                if (child != Coverage.COMPLETE) return child;
 +            }
 +        }
-+        return true;
++        return Coverage.COMPLETE;
 +    }
 +}
 diff --git a/core/java/android/view/Display.java b/core/java/android/view/Display.java
@@ -1205,10 +1207,10 @@ index 00000000..3404eeef
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayFacts.java b/services/core/java/com/android/server/display/AgentDisplayFacts.java
 new file mode 100644
-index 00000000..9b59457c
+index 00000000..ce399ed8
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayFacts.java
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,136 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -1317,6 +1319,12 @@ index 00000000..9b59457c
 +    long evicted;
 +    long sequence;
 +    long structure;
++    long coverageLostAt;
++
++    boolean canReuseTap(long observed, List<Layer> old, List<Layer> next, int x, int y) {
++        return observed >= coverageLostAt && equivalent(old, next, x, y);
++    }
++
 +    String last = "";
 +
 +    AgentDisplayFacts(String rules, int capacity) {
@@ -1575,10 +1583,10 @@ index 00000000..4abc6865
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayService.java b/services/core/java/com/android/server/display/AgentDisplayService.java
 new file mode 100644
-index 00000000..44e51bec
+index 00000000..8ee8d8de
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayService.java
-@@ -0,0 +1,1869 @@
+@@ -0,0 +1,1874 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -1984,6 +1992,9 @@ index 00000000..44e51bec
 +    private record Payload(String digest, Map<Integer, Target> targets, Map<Integer, String> messages) {}
 +
 +    private static Payload decodeWidget(String data) {
++        if (AgentDisplayWindowEpoch.UNSUPPORTED.equals(data)) {
++            return new Payload(AgentDisplayWindowEpoch.UNSUPPORTED, Map.of(), Map.of());
++        }
 +        try {
 +            // Only flat arrays of numbers and quoted strings, never nested objects.
 +            if (!data.startsWith("[") || data.length() > 16384) throw new IllegalArgumentException();
@@ -2001,7 +2012,7 @@ index 00000000..44e51bec
 +            final String digest = body.getString(0);
 +            final JSONArray nodes = body.getJSONArray(1);
 +            final JSONArray labels = body.getJSONArray(2);
-+            if (!digest.matches("WIDGET:[a-fA-F0-9]{64}") || nodes.length() > 256
++            if (!AgentDisplayWindowEpoch.validDigest(digest) || nodes.length() > 256
 +                    || labels.length() > 16 || body.length() != 3) throw new IllegalArgumentException();
 +            final Map<Integer, Target> targets = new HashMap<>();
 +            for (int i = 0; i < nodes.length(); i++) {
@@ -2037,7 +2048,8 @@ index 00000000..44e51bec
 +            if (session.closed || session.phase.stopped() || source == null
 +                    || source.epoch != epoch || session.sourceOverflow) return;
 +            final Payload payload = decodeWidget(data);
-+            final boolean pending = source.stamp() == null;
++            final var previous = source.stamp();
++            final boolean pending = previous == null;
 +            if (pending) enrollmentTrace(session, epoch, "callback seq=" + sequence);
 +            final var receipt = source.receive(epoch, sequence, payload.digest);
 +            if (receipt == AgentDisplayWindowEpoch.Receipt.STALE) return;
@@ -2049,6 +2061,7 @@ index 00000000..44e51bec
 +            final List<Layer> old = geometryChanged ? layers(session) : List.of();
 +            final boolean changed = receipt != AgentDisplayWindowEpoch.Receipt.REPEATED;
 +            if (changed || geometryChanged) session.facts.structure++;
++            source.checkCoverage(previous, session.facts);
 +            source.targets = payload.targets;
 +            final var kinds = geometryChanged ? AgentDisplayFacts.compare(old, layers(session))
 +                    : EnumSet.noneOf(Kind.class);
@@ -2599,7 +2612,7 @@ index 00000000..44e51bec
 +                && session.windows.stream().allMatch(window -> {
 +                    final AgentDisplayWindowEpoch source = session.widgets.get(windowKey(window));
 +                    final var stamp = source == null ? null : source.stamp();
-+                    return stamp != null && stamp.digest().startsWith("WIDGET:");
++                    return stamp != null && stamp.supported();
 +                });
 +    }
 +
@@ -3217,7 +3230,7 @@ index 00000000..44e51bec
 +                return result.put("dispatchStatus", "UNVERIFIED_OBSERVATION");
 +            }
 +            if (session.gate && observation.structure != current.structure
-+                    && (!"tap".equals(input.type) || !AgentDisplayFacts.equivalent(
++                    && (!"tap".equals(input.type) || !session.facts.canReuseTap(observation.structure,
 +                            observation.layers, layers(session), (int) input.x, (int) input.y))) {
 +                return result.put("knownStale", true).put("gateReason", "UNPROVEN_ROUTE")
 +                        .put("dispatchStatus", "STALE_OBSERVATION");
@@ -3450,10 +3463,10 @@ index 00000000..44e51bec
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java b/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java
 new file mode 100644
-index 00000000..5454bcdc
+index 00000000..663b6d96
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,83 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -3475,7 +3488,18 @@ index 00000000..5454bcdc
 +final class AgentDisplayWindowEpoch {
 +    enum Receipt { FIRST, CHANGED, REPEATED, STALE, GAP }
 +
-+    record Stamp(long epoch, long sequence, String digest) {}
++    static final String UNSUPPORTED = "UNSUPPORTED";
++    private static final java.util.regex.Pattern WIDGET =
++            java.util.regex.Pattern.compile("WIDGET:[a-fA-F0-9]{64}");
++
++    static boolean validDigest(String digest) {
++        return digest != null && WIDGET.matcher(digest).matches();
++    }
++
++    // A stamp proves ordering. Only a validated widget digest proves coverage.
++    record Stamp(long epoch, long sequence, String digest) {
++        boolean supported() { return validDigest(digest); }
++    }
 +
 +    java.util.Map<Integer, AgentDisplayFacts.Target> targets = java.util.Map.of();
 +    java.util.Map<Integer, String> messages = java.util.Map.of();
@@ -3490,6 +3514,7 @@ index 00000000..5454bcdc
 +    String state() {
 +        if (mRetired) return "RETIRED";
 +        if (mSequence == 0) return "AWAITING_FIRST_CALLBACK";
++        if (UNSUPPORTED.equals(mDigest)) return UNSUPPORTED;
 +        return "UNKNOWN".equals(mDigest) ? "UNKNOWN_STRUCTURE" : "READY";
 +    }
 +
@@ -3500,6 +3525,7 @@ index 00000000..5454bcdc
 +    Receipt receive(long epoch, long sequence, String digest) {
 +        if (mRetired || this.epoch != epoch || sequence <= mSequence) return Receipt.STALE;
 +        if (sequence != mSequence + 1) return Receipt.GAP;
++        if (!UNSUPPORTED.equals(digest) && !validDigest(digest)) digest = "UNKNOWN";
 +        final String previous = mDigest;
 +        mSequence = sequence;
 +        mDigest = digest;
@@ -3507,8 +3533,21 @@ index 00000000..5454bcdc
 +        return digest.equals(previous) ? Receipt.REPEATED : Receipt.CHANGED;
 +    }
 +
++    // Called after saving the old routes for change classification.
++    void checkCoverage(Stamp previous, AgentDisplayFacts facts) {
++        final Stamp current = stamp();
++        if (current != null && current.supported()) return;
++        targets = java.util.Map.of();
++        messages = java.util.Map.of();
++        if (previous != null && previous.supported()) {
++            // Identical coordinates after recovery cannot prove uninterrupted coverage.
++            facts.coverageLostAt = facts.structure;
++        }
++    }
++
 +    Stamp stamp() {
-+        return "READY".equals(state()) ? new Stamp(epoch, mSequence, mDigest) : null;
++        if (mRetired || mSequence == 0 || "UNKNOWN".equals(mDigest)) return null;
++        return new Stamp(epoch, mSequence, mDigest);
 +    }
 +}
 diff --git a/services/core/java/com/android/server/display/DisplayDeviceInfo.java b/services/core/java/com/android/server/display/DisplayDeviceInfo.java

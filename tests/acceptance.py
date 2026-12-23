@@ -785,16 +785,67 @@ class Trial:
                     self.client.observe(neighbor, received[0]["phaseSeq"])
                     frames[watching] = self.pull(neighbor)
 
+    @contextmanager
+    def f14_case(self, name):
+        result = {"case": name, "status": "FAIL"}
+        try:
+            yield result
+            result["status"] = "PASS"
+        except Exception as error:
+            if isinstance(error, Unsupported):
+                result["status"] = "UNSUPPORTED"
+            result["reason"] = str(error)
+            raise
+        finally:
+            (self.out / f"{name}.json").write_text(json.dumps(result, indent=2) + "\n")
+            print_json(result)
+
+    def f14_sample(self, display, result, *, external=False):
+        def reported():
+            state = self.client.status(display)
+            windows = result["enrollment"] = state["enrollment"]
+            states = {window["state"] for window in windows}
+            return bool(states) and states <= {"READY", "UNSUPPORTED"} and (
+                not external or "UNSUPPORTED" in states)
+
+        wait_until(reported, description="F14 window report")
+        start = time.monotonic_ns()
+        try:
+            frame = self.pull(display, strict=False)
+        finally:
+            result["pullNs"] = time.monotonic_ns() - start
+        md, image = frame
+        decode(image)
+        result.update({key: md[key] for key in ("generation", "observationId", "captureAttempt",
+                      "freshnessStatus", "widgetCoverage", "pixelEvidenceLevel", "captureEvidence")})
+        result["png"] = md["observationId"] + ".png"
+        if md["freshnessStatus"] == "UNVERIFIED":
+            result["unverifiedReasons"] = [
+                name for name, missing in (("WIDGET_COVERAGE", md["widgetCoverage"] != "NATIVE_VIEW"),
+                                           ("FRAME_PROOF", not md["capturedLayerFrameProof"]))
+                if missing]
+        require(md["freshnessStatus"] in ("VERIFIED", "UNVERIFIED"), "Invalid capture outcome")
+        return frame
+
     def f14(self):
-        with self.display() as external:
-            frame = self.launch(external, scene="Surface", strict=False)
+        with self.f14_case("surface") as surface, self.display() as external:
+            self.launch_fixture(external, COMPONENT, "--es", "scene", "Surface")
+            frame = self.f14_sample(external, surface, external=True)
             require(frame[0]["freshnessStatus"] == "UNVERIFIED", "Independent surface was overclaimed")
-            wait_until(lambda: len({e["value"] for e in self.events(external)
-                                    if e["kind"] == "external_frame"}) >= 3,
-                       description="continuous independent producer")
-        with self.display() as display:
+            require(any(item["structureDigest"] == "UNSUPPORTED"
+                        for item in surface["captureEvidence"]), "Missing external window stamp")
+
+            reject(lambda: self.begin(external, frame), "INVALID_THINK_BASELINE")
+
+            def continuous():
+                events = [e for e in self.events(external) if e["kind"] == "external_frame"]
+                surface["externalFrames"] = events
+                return len({e["value"] for e in events}) >= 3
+
+            wait_until(continuous, description="continuous independent producer")
+        with self.f14_case("settings") as settings, self.display() as display:
             self.client.launch(display, "com.android.settings/.Settings")
-            first = self.pull(display, strict=False)
+            first = self.f14_sample(display, settings)
             if first[0]["freshnessStatus"] != "VERIFIED":
                 raise Unsupported("Settings has unsupported window/producer coverage on this image")
             with self.stream(display, first):
