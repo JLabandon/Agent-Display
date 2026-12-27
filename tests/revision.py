@@ -140,7 +140,17 @@ class Checks(Trial):
             kind = "popup_ack" if stimulus == "modal" else ("alternative_ack" if stimulus in ("disable", "remove") else "tap_ack")
             require(any(e["kind"] == kind and action["dispatchNs"] <= e["guestNs"]
                         <= updated["captureStartNs"] for e in events), "Missing action ACK")
-        messages = [m for md in entries for m in md["messages"] if m["kind"] == "MESSAGE"]
+        starts = [x for x in trace if x["event"] == "action_started"]
+        by_id = {md["observationId"]: md for md in entries}
+        winners = [by_id[x["observationId"]] for x in starts]
+        require(len(winners) == rounds, "Wrong submission count")
+        for md in entries:
+            ids = [m["id"] for m in md["messages"]]
+            require(len(set(ids)) == len(ids), "Repeated message inside candidate")
+        messages = [m for md in winners for m in md["messages"]]
+        require(len({m["id"] for m in messages}) == len(messages), "Consumed twice")
+        if stimulus == "temporary":
+            require(entries[1]["messages"] == winners[0]["messages"], "Lost popup feedback")
         print_json(dict(stimulus=stimulus, planners=len(entries), extraPlans=len(entries)-rounds,
                         rounds=rounds, pushes=len(pushes), demands=demand, delivered=len(messages)))
         if stimulus == "insert":
@@ -154,7 +164,6 @@ class Checks(Trial):
         if immediate or policy.table["ADDED"] == "immediate":
             require(pushes and demand and discarded.is_set(), "No replacement plan")
             require(len(entries) == (3 if stimulus == "temporary" else 2), "Repeated replacement")
-            starts = [x for x in trace if x["event"] == "action_started"]
             require(len(starts) == 1 and starts[0]["observationId"] == entries[-1]["observationId"],
                     "Did not execute latest observation")
         else:
@@ -169,9 +178,11 @@ class Checks(Trial):
             require(len(messages) == expected and all(m["text"] == f"notice-{slot}" and
                     m["phase"] == (stimulus if stimulus in ("ACT", "OBSERVE") else "THINK")
                     for m in messages), "Missing, repeated, misphased or foreign history")
-            require(all(m in entries[1]["messages"] for m in messages), "Wrong delivery round")
+            winner = winners[0 if stimulus == "temporary" else 1]
+            require(winner["messages"] == messages and all(m["kind"] == "MESSAGE"
+                    and m["epoch"] > 0 and m["view"] >= 0 for m in messages), "Wrong source or round")
             if stimulus == "burst":
-                require(entries[1]["missedHistory"] == 4, "Incorrect overflow count")
+                require(sum(x["missedHistory"] for x in starts) == 4, "Incorrect overflow count")
             show = [e["guestNs"] for e in events if e["kind"] == "message_show"]
             hide = [e["guestNs"] for e in events if e["kind"] == "message_hide"]
             require(show and len(show) == len(hide) and show[-1] < hide[-1] < entries[1]["captureStartNs"],

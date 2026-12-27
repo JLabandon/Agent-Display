@@ -15,11 +15,16 @@ class Plan:
 
 
 class History:
-    """Commit the local cursor only at planner entry. Frames carry a replayable tail."""
+    """Candidates read the tail. Only the submitted plan consumes it."""
 
     def __init__(self):
         self.scope = None
-        self.cursor = 0
+        self.cursor = self.seen = 0
+
+    def commit(self, high):
+        if high != self.seen:
+            raise ValueError("Plan watermark differs from the current observation")
+        self.cursor = high
 
     def deliver(self, frame):
         metadata, image = frame
@@ -29,13 +34,13 @@ class History:
         tail = metadata.get("history", [])
         high = metadata.get("messageWatermark", 0)
         floor = metadata.get("historyEvicted", 0)
-        if (not 0 <= floor <= high or high < self.cursor or high - floor != len(tail)
+        if (not 0 <= floor <= high or high < self.seen or high - floor != len(tail)
                 or any(item["id"] != i for i, item in enumerate(tail, floor + 1))):
             raise ValueError("Invalid history range")
         messages = [dict(item, historical=True) for item in tail if item["id"] > self.cursor]
         result = dict(metadata, messages=messages, missedHistory=max(0, floor - self.cursor))
         result.pop("history", None)
-        self.scope, self.cursor = scope, high
+        self.scope, self.seen = scope, high
         return result, image
 
 
@@ -123,7 +128,7 @@ class Runtime:
             frame = self.history.deliver(frame)
             self.log("planner_started", epoch=epoch, phaseSeq=phase_seq, observationId=observation,
                      messageIds=[item["id"] for item in frame[0]["messages"]],
-                     watermark=self.history.cursor, missedHistory=frame[0]["missedHistory"])
+                     watermark=self.history.seen, missedHistory=frame[0]["missedHistory"])
             decision = tuple(await self.planner(epoch, frame))
             if len(decision) == 2 and not isinstance(decision[0], str):
                 kind, payload = "tap", decision
@@ -244,10 +249,15 @@ class Runtime:
                             or self.current is None or self.pending_input is not None):
                         self.log("planner_result_discarded", epoch=value.epoch, phaseSeq=value.phase_seq)
                         continue
-                    self.log("action_started", epoch=value.epoch, phaseSeq=value.phase_seq,
-                             observationId=value.observation, kind=value.kind)
+                    metadata = self.current[0]
+                    previous = self.history.cursor
+                    self.history.commit(metadata.get("messageWatermark", 0))
                     self.pending_input = asyncio.create_task(asyncio.to_thread(
                         self.transport.act, value.observation, value.phase_seq, value.kind, *value.payload))
+                    self.log("action_started", epoch=value.epoch, phaseSeq=value.phase_seq,
+                             observationId=value.observation, kind=value.kind,
+                             committedWatermark=self.history.cursor,
+                             missedHistory=max(0, metadata.get("historyEvicted", 0) - previous))
                     self.spawn(self.complete_action(self.pending_input))
                 elif kind == "action":
                     self.pending_input = None
