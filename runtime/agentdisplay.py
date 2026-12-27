@@ -17,7 +17,7 @@ import uuid
 import policy
 
 PNG = b"\x89PNG\r\n\x1a\n"
-PROTOCOL = 5
+PROTOCOL = 6
 MAX_META = 64 * 1024
 MAX_PNG = 16 * 1024 * 1024
 COMPONENT = re.compile(r"[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+\Z")
@@ -49,8 +49,10 @@ def decode_frame(metadata_bytes, image):
     if not isinstance(metadata, dict) or metadata.get("protocol") != PROTOCOL:
         raise ValueError("Unsupported AgentDisplay protocol")
     if image:
+        if metadata.get("captureStatus") != "CAPTURED":
+            raise ValueError("Missing successful capture status")
         if not {"history", "messageWatermark", "historyEvicted", "factSequence"} <= metadata.keys():
-            raise ValueError("Protocol 5 history missing")
+            raise ValueError("Protocol 6 history missing")
         if len(image) < 24 or not image.startswith(PNG) or image[12:16] != b"IHDR":
             raise ValueError("Invalid AgentDisplay PNG")
         if struct.unpack(">II", image[16:24]) != (metadata["width"], metadata["height"]):
@@ -93,15 +95,15 @@ class Client:
             raise RuntimeError(message or "ADB command failed")
         return result.stdout
 
-    def create(self, width=720, height=1280, density=320, gate=True, suspend=True, control_hz=None):
+    def create(self, width=720, height=1280, density=320, suspend=True, control_hz=None):
         arguments = ["cmd", "display", "agentdisplay",
                      "create" if control_hz is None else "control",
-                     str(width), str(height), str(density), str(int(gate)), str(int(suspend))]
+                     str(width), str(height), str(density), str(int(suspend))]
         if control_hz is not None:
             arguments.append(str(control_hz))
         help_text = self.run("shell", "cmd", "display", "agentdisplay", "help")
         if f"protocol={PROTOCOL}".encode() not in help_text.split():
-            raise RuntimeError("AgentDisplay protocol 5 required, check the guest image")
+            raise RuntimeError("AgentDisplay protocol 6 required, check the guest image")
         arguments.extend((self.policy.wire, str(self.policy.capacity)))
         handle = json.loads(self.run("shell", *arguments))
         if (handle.get("protocol") != PROTOCOL or handle.get("rules") != self.policy.wire
@@ -109,7 +111,7 @@ class Client:
             # Release the newly allocated display even if the patched guest uses an older protocol.
             handle["adbSerial"] = self.serial
             self.release(handle)
-            raise RuntimeError("AgentDisplay protocol 5 policy mismatch")
+            raise RuntimeError("AgentDisplay protocol 6 policy mismatch")
         handle["adbSerial"] = self.serial
         handle["config"] = self.policy.describe()
         return handle
@@ -129,9 +131,6 @@ class Client:
 
     def control_surface(self, handle, attached):
         return json.loads(self.command("control-surface", handle, int(attached)))
-
-    def journal(self, handle, after=0):
-        return json.loads(self.command("journal", handle, after))
 
     def status(self, handle):
         data = json.loads(self.command("status", handle))
@@ -161,13 +160,15 @@ class Client:
     def phase_command(self, handle, name, *arguments):
         metadata = json.loads(self.command(name, handle, *arguments))
         self.check_target(metadata, handle)
+        handle["phaseSeq"] = metadata["phaseSeq"]
         return metadata
 
     def think(self, handle, observation, *, push):
+        self.check_target(observation, handle)
         if push and not handle.get("config", {}).get("pushAllowed", True):
             raise ValueError("Pull-only session cannot subscribe to Push")
         return self.phase_command(handle, "think", observation["phaseSeq"], observation["observationId"],
-                                  observation["interactionRevisionAtSnapshot"], int(push))
+                                  int(push))
 
     def observe(self, handle, phase_seq):
         return self.phase_command(handle, "observe", phase_seq)
@@ -175,10 +176,10 @@ class Client:
     def stop(self, handle):
         return self.phase_command(handle, "stop")
 
-    def pull(self, handle, timeout_ms=2000, after=None, *, phase_seq=None):
+    def pull(self, handle, timeout_ms=5000, after=None, *, phase_seq=None):
         import io
         if phase_seq is None:
-            phase_seq = self.status(handle)["phaseSeq"]
+            phase_seq = handle["phaseSeq"]
         args = [uuid.uuid4().hex, timeout_ms, phase_seq]
         if after:
             args.append(after)
@@ -187,21 +188,22 @@ class Client:
         if frame is None or not frame[1] or stream.read(1):
             raise ValueError("Expected one Pull observation")
         self.check_target(frame[0], handle)
-        if (frame[0].get("requestId") != args[0] or frame[0].get("trigger") != "PULL"
+        if (frame[0].get("afterActionId") != after or frame[0].get("requestId") != args[0] or frame[0].get("trigger") != "PULL"
                 or frame[0].get("phaseSeq") != phase_seq or frame[0].get("phase") != "OBSERVE"):
             raise ValueError("Pull request correlation failed")
         return frame
 
-    def act(self, handle, x, y, source, *, phase_seq):
-        return self.send_input(handle, source, "tap", x, y, phase_seq=phase_seq)
+    def act(self, handle, x, y, *, phase_seq):
+        return self.send_input(handle, "tap", x, y, phase_seq=phase_seq)
 
-    def send_input(self, handle, source, kind, *payload, phase_seq):
+    def send_input(self, handle, kind, *payload, phase_seq):
         action = uuid.uuid4().hex
         try:
-            result = json.loads(self.command("act", handle, phase_seq, action, source, kind, *payload))
+            result = json.loads(self.command("act", handle, phase_seq, action, kind, *payload))
             self.check_target(result, handle)
             if result["actionId"] != action:
                 raise ValueError("Action correlation failed")
+            handle["phaseSeq"] = result["phaseSeq"]
             return result
         except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as error:
             raise InputCommandError(action, str(error)) from error
@@ -277,9 +279,9 @@ def save_frame(frame, directory):
     if png:
         directory.mkdir(parents=True, exist_ok=True)
         identifier = metadata["observationId"]
-        if not IDENTIFIER.fullmatch(identifier):
+        if not IDENTIFIER.fullmatch(identifier) or not IDENTIFIER.fullmatch(metadata["generation"]):
             raise ValueError("Invalid observation ID")
-        path = directory / (identifier + ".png")
+        path = directory / (metadata["generation"] + "-" + identifier + ".png")
         with path.open("xb") as file:
             file.write(png)
         metadata = {**metadata, "imagePath": str(path)}
@@ -307,7 +309,6 @@ def main():
     create.add_argument("--width", type=int, default=720)
     create.add_argument("--height", type=int, default=1280)
     create.add_argument("--density", type=int, default=320)
-    create.add_argument("--ungated", action="store_true")
     create.add_argument("--always-draw", action="store_true")
     create.add_argument("--control-hz", type=int, help="Create a regular VD with the same observer")
     commands.add_parser("status")
@@ -317,40 +318,36 @@ def main():
     observe.add_argument("--phase-seq", required=True, type=int)
     think = commands.add_parser("think")
     think.add_argument("--observation", required=True, type=Path,
-                       help="Observation JSON with observationId, phaseSeq and revision")
+                       help="Observation JSON with observationId, phaseSeq")
     think.add_argument("--push", action="store_true")
     launch = commands.add_parser("launch")
     launch.add_argument("component")
     pull = commands.add_parser("pull")
+    pull.add_argument("--phase-seq", required=True, type=int)
     pull.add_argument("--output", type=Path, required=True)
     pull.add_argument("--after")
-    pull.add_argument("--deadline-ms", type=int, default=2000)
+    pull.add_argument("--deadline-ms", type=int, default=5000)
     act = commands.add_parser("act")
     act.add_argument("x", type=float)
     act.add_argument("y", type=float)
-    act.add_argument("--source", required=True)
     act.add_argument("--phase-seq", required=True, type=int)
     swipe = commands.add_parser("swipe")
     for coordinate in ("x", "y", "end_x", "end_y"):
         swipe.add_argument(coordinate, type=float)
     swipe.add_argument("--duration-ms", type=int, default=300)
-    swipe.add_argument("--source", required=True)
     swipe.add_argument("--phase-seq", required=True, type=int)
     entry = commands.add_parser("text")
     entry.add_argument("value")
-    entry.add_argument("--source", required=True)
     entry.add_argument("--phase-seq", required=True, type=int)
     subscribe = commands.add_parser("subscribe")
     subscribe.add_argument("--seconds", type=int, default=30)
-    journal = commands.add_parser("journal")
-    journal.add_argument("--after-revision", type=int, default=0)
     subscribe.add_argument("--output", type=Path, required=True)
     opts = parser.parse_args()
 
     client = Client(opts.adb, opts.serial, policy.selected(opts))
     if opts.command == "create":
         handle = client.create(opts.width, opts.height, opts.density,
-                               gate=not opts.ungated, suspend=not opts.always_draw,
+                               suspend=not opts.always_draw,
                                control_hz=opts.control_hz)
         try:
             write_handle(opts.handle, handle)
@@ -370,7 +367,7 @@ def main():
         case "launch":
             print_json(client.launch(handle, opts.component))
         case "pull":
-            print_json(save_frame(client.pull(handle, opts.deadline_ms, opts.after), opts.output))
+            print_json(save_frame(client.pull(handle, opts.deadline_ms, opts.after, phase_seq=opts.phase_seq), opts.output))
         case "think":
             print_json(client.think(handle, json.loads(opts.observation.read_text()), push=opts.push))
         case "observe":
@@ -379,18 +376,16 @@ def main():
             print_json(client.stop(handle))
         case "act" | "swipe" | "text":
             if opts.command == "act":
-                result = client.act(handle, opts.x, opts.y, opts.source, phase_seq=opts.phase_seq)
+                result = client.act(handle, opts.x, opts.y, phase_seq=opts.phase_seq)
             elif opts.command == "swipe":
-                result = client.send_input(handle, opts.source, "swipe",
+                result = client.send_input(handle, "swipe",
                                            opts.x, opts.y, opts.end_x, opts.end_y, opts.duration_ms,
                                            phase_seq=opts.phase_seq)
             else:
-                result = client.send_input(handle, opts.source, "text", opts.value, phase_seq=opts.phase_seq)
+                result = client.send_input(handle, "text", opts.value, phase_seq=opts.phase_seq)
             print_json(result)
             if result["dispatchStatus"] != "INPUT_FINISHED":
                 raise SystemExit(2)
-        case "journal":
-            print_json(client.journal(handle, opts.after_revision))
         case "subscribe":
             for frame in client.subscribe(handle, opts.seconds):
                 print_json(save_frame(frame, opts.output))

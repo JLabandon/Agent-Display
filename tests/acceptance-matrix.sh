@@ -23,7 +23,7 @@ for scene in W1 W2 W3; do
     run "$scene" --repeat 5 --cycles 12 --cases F02 --scene "$scene"
     run "$scene-pull" --repeat 5 --cycles 12 --cases F06 --scene "$scene"
 done
-for change in move disable remove insert popup ime rotation; do
+for change in move disable remove popup ime rotation; do
     run "$change" --repeat 5 --cases F07 --change "$change"
 done
 for slots in 2 4; do

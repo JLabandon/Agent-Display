@@ -194,7 +194,7 @@ public class Workload extends Activity {
             wrongTarget = new View(this);
             wrongTarget.setVisibility(View.GONE);
             wrongTarget.setBackgroundColor(Color.RED);
-            wrongTarget.setOnClickListener(view -> advance("wrong_target_ack", 1));
+            wrongTarget.setOnClickListener(view -> advance("wrong_target_ack", ++ack));
             root.addView(wrongTarget, new FrameLayout.LayoutParams(340, 170, Gravity.CENTER));
             root.addView(button, new FrameLayout.LayoutParams(340, 170, Gravity.CENTER));
         }
@@ -206,7 +206,7 @@ public class Workload extends Activity {
             alternative = new View(this);
             alternative.setVisibility(View.GONE);
             alternative.setBackgroundColor(Color.rgb(34, 168, 84));
-            alternative.setOnClickListener(v -> advance("tap_ack", ++ack));
+            alternative.setOnClickListener(v -> advance("alternative_ack", ++ack));
             root.addView(alternative, new FrameLayout.LayoutParams(200, 110, Gravity.TOP | Gravity.END));
         }
         oracle = new Oracle();

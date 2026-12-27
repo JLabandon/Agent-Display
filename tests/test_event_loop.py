@@ -9,22 +9,15 @@ from event_loop import Runtime
 
 
 def frame(revision, sequence, identifier, **fields):
-    return dict(observationId=identifier, captureSequence=sequence,
-                interactionRevisionAtSnapshot=revision, freshnessStatus="VERIFIED",
+    return dict(observationId=str(sequence), captureStatus="CAPTURED", generation="test", displayId=1,
                 trigger="PULL", **{"phase": "OBSERVE", "phaseSeq": 1, **fields}), b"fixture"
 
 
 def pushed(revision, sequence, identifier, event_revision=None, phase_seq=2, head=None):
     metadata, image = frame(revision, sequence, identifier)
-    metadata.update(trigger="PUSH", phase="THINK", phaseSeq=phase_seq,
-                    eventRevision=event_revision or revision,
-                    headRevision=revision if head is None else head)
+    metadata.update(trigger="PUSH", phase="THINK", phaseSeq=phase_seq)
     return metadata, image
 
-
-def failed_event(revision, reason, head=None):
-    return dict(eventRevision=revision, phase="THINK", phaseSeq=2, freshnessStatus="FAILED",
-                error=reason, headRevision=head if head is not None else revision), b""
 
 
 class FakeClock:
@@ -67,14 +60,11 @@ class FakeDevice:
 
     def think(self, metadata, push):
         assert metadata["phaseSeq"] == self.phase_seq
-        baseline = metadata["interactionRevisionAtSnapshot"]
-        if not push and self.head > baseline:
-            raise RuntimeError("THINK_BASELINE_STALE")
+        baseline = int(metadata["observationId"])
         self.phase_seq += 1
         self.thought.append((self.phase_seq, baseline))
         ready = dict(type="THINK_READY", phase="THINK", phaseSeq=self.phase_seq,
-                     observationId=metadata["observationId"], baselineRevision=baseline,
-                     headRevision=max(baseline, self.head))
+                     pending=self.head > baseline)
         if push:
             self.loop.call_soon_threadsafe(self.waiting.put_nowait, (ready, b""))
         return ready
@@ -89,8 +79,7 @@ class FakeDevice:
             return dict(actionId=f"act-{self.action_number}", dispatchStatus=status,
                         phase="OBSERVE", phaseSeq=self.phase_seq)
         return dict(actionId=f"act-{self.action_number}", dispatchStatus=status,
-                    phase="THINK", phaseSeq=self.phase_seq, interactionRevisionAtGate=self.head,
-                    sourceObservationId=source)
+                    phase="THINK", phaseSeq=self.phase_seq)
 
     def observe(self, phase_seq):
         assert phase_seq == self.phase_seq
@@ -127,7 +116,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         timing = {} if clock is None else dict(clock=clock)
         self.runtime = Runtime(self.device, planner, record, cancel_planner=cancel, **timing)
         self.job = asyncio.create_task(self.runtime.run(
-            frame(1, 1, "old"), subscribe=subscribe, timeout=3, rounds=rounds))
+            frame(1, 1, "1"), subscribe=subscribe, timeout=3, rounds=rounds))
         self.addAsyncCleanup(self.clean_up)
         if subscribe:
             await self.expect("think_ready")
@@ -153,126 +142,52 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.job
         self.assertEqual(self.device.lifecycle, ["stop", "subscription_closed"])
 
-    async def test_verified_push_behind_guest_head_never_starts_planner(self):
-        await self.start()
-        _, _, old = await self.next_plan()
-        await self.device.waiting.put(pushed(2, 2, "behind-head", head=3))
-        obsolete = await self.expect("obsolete_snapshot")
-        self.assertEqual(obsolete["headRevision"], 3)
-        old.set_result((1, 1))
-        await self.expect("planner_result_discarded")
-        self.assertTrue(self.futures.empty())
-        self.assertEqual(self.device.received, [])
-
-        await self.device.waiting.put(pushed(3, 3, "at-head"))
-        _, name, latest = await self.next_plan()
-        self.assertEqual(name, "at-head")
-        latest.set_result((3, 3))
-        await self.job
-        self.assertEqual(self.device.received, [(3, 3, "at-head")])
-
     async def test_late_old_result_does_not_issue_input(self):
         await self.start()
         _, _, old = await self.next_plan()
-        await self.device.waiting.put(pushed(2, 2, "new"))
+        await self.device.waiting.put(pushed(2, 2, "2"))
         _, name, new = await self.next_plan()
-        self.assertEqual(name, "new")
+        self.assertEqual(name, "2")
         old.set_result((1, 1))
         await self.expect("planner_result_discarded")
         new.set_result((2, 2))
         await self.job
-        self.assertEqual(self.device.received, [(2, 2, "new")])
+        self.assertEqual(self.device.received, [(2, 2, "2")])
         self.assertEqual(self.device.subscriptions, 1)
         self.assertTrue(self.device.watcher_closed)
 
     async def test_running_future_is_actually_cancelled(self):
         await self.start(cancel=True)
         _, _, old = await self.next_plan()
-        await self.device.waiting.put(pushed(2, 2, "new"))
+        await self.device.waiting.put(pushed(2, 2, "2"))
         await self.expect("planner_cancelled")
         self.assertTrue(old.cancelled())
         _, _, new = await self.next_plan()
         new.set_result((2, 2))
         await self.job
 
-    async def test_superseded_event_invalidates_until_image(self):
-        await self.start()
-        _, _, old = await self.next_plan()
-        await self.device.waiting.put(failed_event(2, "SUPERSEDED", head=3))
-        await self.expect("push_received")
-        old.set_result((1, 1))
-        await self.expect("planner_result_discarded")
-        await self.device.waiting.put(pushed(3, 3, "new"))
-        _, _, new = await self.next_plan()
-        new.set_result((2, 2))
-        await self.job
-        self.assertEqual(len(self.device.received), 1)
-
-    async def test_gap_fails_without_dispatch(self):
-        await self.start()
-        await self.next_plan()
-        await self.device.waiting.put(pushed(3, 2, "gap"))
-        with self.assertRaisesRegex(RuntimeError, "event gap"):
-            await self.job
-        self.assertEqual(self.device.received, [])
-
-    async def test_gate_reject_waits_for_replacement(self):
-        await self.start()
-        self.device.responses = ["STALE_OBSERVATION"]
-        self.device.head = 2
-        _, _, old = await self.next_plan()
-        old.set_result((1, 1))
-        await self.expect("action_result")
-        await self.device.waiting.put(pushed(2, 2, "new"))
-        _, _, new = await self.next_plan()
-        new.set_result((2, 2))
-        await self.job
-        self.assertEqual(self.device.received, [(1, 1, "old"), (2, 2, "new")])
-
     async def test_stale_sequence_does_not_replace_latest_capture(self):
         await self.start()
         await self.next_plan()
-        await self.device.waiting.put(pushed(3, 4, "new", event_revision=2))
+        await self.device.waiting.put(pushed(3, 4, "2", event_revision=2))
         await self.expect("snapshot_accepted")
         await self.device.waiting.put(pushed(3, 3, "late", event_revision=3))
         await self.expect("obsolete_snapshot")
         _, name, new = await self.next_plan()
-        self.assertEqual(name, "new")
+        self.assertEqual(name, "4")
         new.set_result((2, 2))
         await self.job
-        self.assertEqual(self.device.received, [(2, 2, "new")])
+        self.assertEqual(self.device.received, [(2, 2, "4")])
 
     async def test_ready_delivers_opening_changes_before_starting_first_plan(self):
         await self.start(head=3)
-        await self.device.waiting.put(failed_event(2, "SUPERSEDED", head=3))
-        await self.expect("push_received")
         self.assertTrue(self.futures.empty())
-        await self.device.waiting.put(pushed(3, 3, "replacement"))
+        await self.device.waiting.put(pushed(3, 3, "3"))
         _, name, current = await self.next_plan()
-        self.assertEqual(name, "replacement")
+        self.assertEqual(name, "3")
         current.set_result((3, 3))
         await self.job
-        self.assertEqual(self.device.received, [(3, 3, "replacement")])
-
-    async def test_last_failed_push_terminates_without_input(self):
-        await self.start(cancel=True)
-        _, _, old = await self.next_plan()
-        await self.device.waiting.put(failed_event(2, "CAPTURE_FAILED"))
-        with self.assertRaisesRegex(RuntimeError, "CAPTURE_FAILED"):
-            await self.job
-        self.assertTrue(old.cancelled())
-        self.assertEqual(self.device.received, [])
-        self.assertEqual(self.runtime.plans, {})
-
-    async def test_gate_reject_without_successor_stops(self):
-        await self.start()
-        self.device.responses = ["STALE_OBSERVATION"]
-        _, _, old = await self.next_plan()
-        old.set_result((1, 1))
-        with self.assertRaisesRegex(RuntimeError, "without a successor"):
-            await self.job
-        self.assertEqual(self.device.received, [(1, 1, "old")])
-        self.assertEqual(self.device.pulls, [])
+        self.assertEqual(self.device.received, [(3, 3, "3")])
 
     async def test_cancelling_loop_settles_in_flight_input(self):
         from threading import Event
@@ -301,7 +216,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await self.job
         self.assertEqual((await self.expect("input_settled_after_stop"))["action"]["dispatchStatus"],
                          "INPUT_FINISHED")
-        self.assertEqual(self.device.received, [(1, 1, "old")])
+        self.assertEqual(self.device.received, [(1, 1, "1")])
         self.assertEqual(self.runtime.plans, {})
 
     async def test_in_flight_action_cannot_overwrite_newer_push(self):
@@ -323,20 +238,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         try:
             self.assertTrue(await asyncio.to_thread(entered.wait, 1))
             await self.device.waiting.put(pushed(5, 6, "newer", event_revision=2))
-            await self.expect("push_received")
-            new = await self.expect("snapshot_accepted")
-            self.assertEqual(new["observationId"], "newer")
+            await self.expect("obsolete_push")
         finally:
             finish.set()
-        with self.assertRaisesRegex(RuntimeError, "lacks current evidence"):
-            await self.job
-        self.assertEqual(self.device.received, [(1, 1, "old")])
-        self.assertEqual(self.runtime.current[0]["observationId"], "newer")
+        await self.job
+        self.assertEqual(self.device.received, [(1, 1, "1")])
+        self.assertEqual(self.runtime.current[0]["observationId"], "5")
 
     async def test_serial_changes_release_obsolete_futures(self):
         await self.start(cancel=True)
         _, _, previous = await self.next_plan()
-        for revision in range(2, 30):
+        for revision in range(2, 70):
             message = pushed(revision, revision, f"observation-{revision}")
             await self.device.waiting.put(message)
             _, _, current = await self.next_plan()
@@ -344,47 +256,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(len(self.runtime.plans), 1)
             previous = current
         previous.set_result((2, 2))
-        self.device.pull_after = lambda after, seq: frame(29, 30, "after", phaseSeq=seq, afterActionId=after)
+        self.device.pull_after = lambda after, seq: frame(69, 70, "after", phaseSeq=seq, afterActionId=after)
         await self.job
-        self.assertEqual(self.device.received, [(2, 2, "observation-29")])
+        self.assertEqual(self.device.received, [(2, 2, "69")])
         self.assertEqual(self.runtime.plans, {})
-
-    async def test_two_rounds_skip_revisions_covered_by_post_action_pull(self):
-        await self.start(rounds=2)
-        _, _, first = await self.next_plan()
-        self.device.pull_after = lambda after, seq: frame(
-            35 if seq == 4 else 42, 5 if seq == 4 else 7, f"after-{seq}",
-            phaseSeq=seq, afterActionId=after)
-        first.set_result((1, 1))
-        _, name, next_round_old = await self.next_plan()
-        self.assertEqual(name, "after-4")
-        self.assertEqual(self.device.thought, [(2, 1), (5, 35)])
-        await self.device.waiting.put(pushed(2, 3, "late-old-phase", phase_seq=2))
-        await self.expect("obsolete_push")
-        await self.device.waiting.put(pushed(36, 6, "successor", phase_seq=5))
-        _, name, next_round = await self.next_plan()
-        self.assertEqual(name, "successor")
-        next_round_old.set_result((9, 9))
-        await self.expect("planner_result_discarded")
-        next_round.set_result(("swipe", 1, 2, 1, 7, 520))
-        output = await self.job
-        self.assertEqual([pair[0]["actionId"] for pair in output], ["act-1", "act-2"])
-        self.assertEqual([pair[1][0]["phaseSeq"] for pair in output], [4, 7])
-        self.assertEqual(len(self.device.thought), 2)
-        self.assertEqual(self.device.received, [(1, 1, "old"), (1, 2, 1, 7, 520, "successor")])
-        self.assertTrue(self.device.stopped)
-
-    async def test_pull_only_reenters_observe_after_pre_dispatch_rejection(self):
-        await self.start(subscribe=False)
-        self.device.responses = ["STALE_OBSERVATION"]
-        _, _, first = await self.next_plan()
-        first.set_result((1, 1))
-        _, name, second = await self.next_plan()
-        self.assertEqual(name, "after-3")
-        second.set_result((2, 2))
-        await self.job
-        self.assertEqual(self.device.pulls, [(None, 3), ("act-2", 6)])
-        self.assertEqual(self.device.subscriptions, 0)
 
     async def test_partial_input_is_not_dispatched_again(self):
         await self.start()
@@ -393,17 +268,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         plan.set_result((1, 1))
         with self.assertRaisesRegex(RuntimeError, "PARTIAL_INPUT"):
             await self.job
-        self.assertEqual(self.device.received, [(1, 1, "old")])
+        self.assertEqual(self.device.received, [(1, 1, "1")])
         self.assertEqual(self.device.pulls, [])
         self.assertEqual((await self.expect("terminal_input"))["actionId"], "act-1")
         self.assertTrue(self.device.stopped)
-
-    async def test_pull_only_raced_baseline_stops_before_planning(self):
-        await self.start(subscribe=False, head=2)
-        with self.assertRaisesRegex(RuntimeError, "THINK_BASELINE_STALE"):
-            await self.job
-        self.assertEqual(self.device.pulls, [])
-        self.assertEqual(self.device.received, [])
 
     async def test_first_dispatch_abort_ends_without_retry(self):
         await self.start()
@@ -412,7 +280,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         candidate.set_result((1, 1))
         with self.assertRaisesRegex(RuntimeError, "REJECTED_BEFORE_DISPATCH"):
             await self.job
-        self.assertEqual(self.device.received, [(1, 1, "old")])
+        self.assertEqual(self.device.received, [(1, 1, "1")])
         self.assertEqual(self.device.pulls, [])
 
     async def test_old_packet_delivered_during_post_action_pull_is_ignored(self):
@@ -437,44 +305,26 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         finally:
             finish.set()
         action, frame_after = await self.job
-        self.assertEqual(frame_after[0]["observationId"], "after-4")
+        self.assertEqual(frame_after[0]["observationId"], "5")
         self.assertEqual(frame_after[0]["afterActionId"], action["actionId"])
         self.assertTrue(self.futures.empty())
-
-    async def test_delayed_successor_uses_single_task_deadline(self):
-        clock = FakeClock()
-        await self.start(clock=clock)
-        _, _, old = await self.next_plan()
-        await self.device.waiting.put(failed_event(2, "SUPERSEDED", head=3))
-        await self.expect("push_received")
-        clock.advance(1.25)
-        old.set_result((1, 1))
-        await self.expect("planner_result_discarded")
-        self.assertFalse(self.job.done())
-        await self.device.waiting.put(pushed(3, 3, "slow-successor"))
-        _, name, plan = await self.next_plan()
-        self.assertEqual(name, "slow-successor")
-        plan.set_result((2, 2))
-        await self.job
-        self.assertEqual(self.device.received, [(2, 2, "slow-successor")])
-        self.assertEqual(self.device.pulls, [("act-1", 4)])
 
     async def test_continuous_changes_do_not_extend_task_deadline(self):
         clock = FakeClock()
         await self.start(clock=clock, cancel=True)
         await self.next_plan()
         for revision in range(2, 5):
-            await self.device.waiting.put(failed_event(revision, "SUPERSEDED", head=revision + 1))
+            await self.device.waiting.put(pushed(revision, revision, "update"))
             await self.expect("push_received")
             clock.advance(.75)
         clock.advance(1)
-        await self.device.waiting.put(failed_event(5, "SUPERSEDED", head=6))
+        await self.device.waiting.put(pushed(5, 5, "update"))
         with self.assertRaises(TimeoutError):
             await self.job
         self.assertEqual(self.device.received, [])
 
     async def test_terminal_think_and_source_overflow_never_retry_stream(self):
-        for reason in ("EVENT_HISTORY_OVERFLOW 2..4", "SOURCE_OVERFLOW"):
+        for reason in ("DRAW_TIMEOUT", "SOURCE_OVERFLOW"):
             with self.subTest(reason=reason):
                 await self.start()
                 await self.next_plan()
@@ -510,25 +360,43 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await self.job
         self.assertEqual(self.device.subscriptions, 1)
         self.assertEqual(self.device.thought, [(2, 1)])
-        self.assertEqual(self.device.received, [(1, 1, "old")])
+        self.assertEqual(self.device.received, [(1, 1, "1")])
         self.assertEqual(self.device.pulls, [])
         self.assertTrue(self.device.stopped)
 
-    async def test_unverified_push_is_never_used_to_plan(self):
-        await self.start(cancel=True)
-        _, _, old = await self.next_plan()
-        metadata, image = pushed(2, 2, "unverified")
-        metadata["freshnessStatus"] = "UNVERIFIED"
-        await self.device.waiting.put((metadata, image))
-        with self.assertRaisesRegex(RuntimeError, "lacks required evidence"):
-            await self.job
-        self.assertTrue(old.cancelled())
-        self.assertEqual(self.device.received, [])
-
-    async def test_verified_observation_allows_text_decision(self):
+    async def test_captured_observation_allows_text_decision(self):
         await self.start(subscribe=False)
         _, _, decision = await self.next_plan()
         decision.set_result(("text", "sample"))
         action, image = await self.job
-        self.assertEqual(self.device.received, [("sample", "old")])
+        self.assertEqual(self.device.received, [("sample", "1")])
         self.assertEqual(image[0]["afterActionId"], action["actionId"])
+
+    async def test_cross_display_push_stops_without_input(self):
+        await self.start()
+        await self.next_plan()
+        other = pushed(2, 2, "other")
+        other[0]["displayId"] = 2
+        await self.device.waiting.put(other)
+        with self.assertRaisesRegex(ValueError, "Cross-session"):
+            await self.job
+        self.assertFalse(self.device.received)
+
+    async def test_failed_capture_never_enters_planner(self):
+        await self.start()
+        await self.next_plan()
+        failed = pushed(2, 2, "failed")
+        failed[0].update(captureStatus="FAILED", messageWatermark=1, history=[dict(id=1)])
+        await self.device.waiting.put(failed)
+        with self.assertRaisesRegex(RuntimeError, "capture failed"):
+            await self.job
+        self.assertEqual(self.runtime.history.cursor, 0)
+        self.assertFalse(self.device.received)
+
+    async def test_pull_only_does_not_need_subscription(self):
+        await self.start(head=4, subscribe=False)
+        _, _, plan = await self.next_plan()
+        plan.set_result(("swipe", 2, 3, 4, 5, 400))
+        await self.job
+        self.assertEqual(self.device.subscriptions, 0)
+        self.assertEqual(self.device.received, [(2, 3, 4, 5, 400, "1")])

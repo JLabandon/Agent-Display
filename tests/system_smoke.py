@@ -10,13 +10,13 @@ from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime"))
 from agentdisplay import Client
-from demo import COMPONENT, FIXTURE, launch_ready, run, verified
+from demo import COMPONENT, FIXTURE, launch_ready, run, captured
 
 
 def expect_failure(operation, expected):
     try:
         operation()
-    except RuntimeError as error:
+    except (RuntimeError, ValueError) as error:
         if expected not in str(error):
             raise
         return str(error)
@@ -43,7 +43,7 @@ def run_case(client, case, out, think):
                 try:
                     print(expect_failure(lambda: client.pull(handle), "SECURE_OR_CROSS_USER_WINDOW"))
                     break
-                except RuntimeError as error:
+                except (RuntimeError, ValueError) as error:
                     if attempt == 4 or "NO_ACTIVE_WINDOWS" not in str(error):
                         raise
                     time.sleep(.15)
@@ -53,22 +53,18 @@ def run_case(client, case, out, think):
             print(json.dumps(metadata))
             if not png:
                 raise RuntimeError("No screenshot from ordinary offline app")
-            if metadata["freshnessStatus"] != "VERIFIED":
-                raise RuntimeError("Ordinary app coverage is UNVERIFIED")
+            if metadata["captureStatus"] != "CAPTURED":
+                raise RuntimeError("Ordinary app capture failed")
         elif case == "two-displays":
             second = client.create()
             try:
-                first_obs = verified(launch_ready(client, handle, ("--es", "scene", "W1")))
+                first_obs = captured(launch_ready(client, handle, ("--es", "scene", "W1")))
                 client.launch(second, FIXTURE + "/.SecondaryWorkload", ("--es", "scene", "W1"))
-                second_obs = verified(client.pull(second))
+                second_obs = captured(client.pull(second))
                 if first_obs["displayId"] == second_obs["displayId"]:
                     raise RuntimeError("Logical ID collision")
-                seq = client.think(second, second_obs, push=False)["phaseSeq"]
-                denied = client.act(second, 360, 640, first_obs["observationId"], phase_seq=seq)
-                if denied["dispatchStatus"] != "UNKNOWN_OBSERVATION":
-                    raise RuntimeError("Cross-display source was accepted")
-                print(json.dumps(denied))
-                held = verified(client.pull(handle))
+                expect_failure(lambda: client.think(second, first_obs, push=False), "Cross-display")
+                held = captured(client.pull(handle))
                 print(json.dumps(held))
             finally:
                 client.release(second)

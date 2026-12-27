@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime"))
 from agentdisplay import Client, save_frame
 from event_loop import History, Runtime
 from policy import Policy
-from test_event_loop import FakeDevice, frame, pushed, failed_event
+from test_event_loop import FakeDevice, frame, pushed
 
 
 def payload(pair, low, high, display=1):
@@ -22,7 +22,6 @@ class PolicyTests(unittest.TestCase):
     def test_map(self):
         self.assertEqual(Policy("selective").wire, "0222110")
         self.assertEqual(Policy("selective", ("ADDED=immediate",)).wire, "0222210")
-        self.assertEqual(Policy("selective", ("MESSAGE=ignore",)).wire, "0222100")
         self.assertFalse(Policy("pull-only").describe()["pushAllowed"])
         self.assertNotEqual(Policy().describe()["sha256"], Policy("pull-only").describe()["sha256"])
 
@@ -36,8 +35,8 @@ class PolicyTests(unittest.TestCase):
     def test_old_guest(self):
         class Old(Client):
             def run(self, *args):
-                return b"protocol=4"
-        with self.assertRaisesRegex(RuntimeError, "protocol 5"):
+                return b"protocol=5"
+        with self.assertRaisesRegex(RuntimeError, "protocol 6"):
             Old("adb", "serial").create()
 
     def test_replay_eviction_and_isolation(self):
@@ -74,7 +73,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         rt.accept(payload(frame(1, 1, "a"), 0, 1))
         rt.maybe_plan()
         abandoned = rt.plans[rt.epoch]
-        rt.receive_push(failed_event(2, "SUPERSEDED", 3))
+        rt.invalidate()
         with self.assertRaises(asyncio.CancelledError):
             await abandoned
         self.assertEqual(rt.history.cursor, 0)
@@ -97,15 +96,14 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([len(items) for items in calls], [0, 2, 0])
         self.assertEqual(len(device.pulls), 3)
 
-    async def test_unproven_route_requests_pull(self):
-        class Device(FakeDevice):
-            def act(self, *args):
-                return dict(super().act(*args), gateReason="UNPROVEN_ROUTE")
-        async def plan(epoch, obs):
-            return 1, 1
-        device = Device()
-        device.responses = ["STALE_OBSERVATION"]
-        rt = Runtime(device, plan, lambda row: None)
-        await rt.run(frame(1, 1, "a"), subscribe=True, timeout=2)
-        self.assertEqual(len(device.pulls), 2)
-        self.assertEqual(device.subscriptions, 1)
+    async def test_blocking_push_delivers_message_and_later_arrival_once(self):
+        rt = Runtime(FakeDevice(), None, lambda row: None)
+        rt.phase, rt.phase_seq, rt.ready = "THINK", 2, True
+        rt.accept(payload(frame(1, 1, "initial"), 0, 0))
+        update = payload(pushed(2, 2, "modal"), 0, 1)
+        rt.receive_push(update)
+        self.assertEqual(rt.history.cursor, 0)
+        self.assertEqual([m["id"] for m in rt.history.deliver(rt.current)[0]["messages"]], [1])
+        newer = payload(frame(3, 3, "later"), 0, 2)
+        self.assertEqual([m["id"] for m in rt.history.deliver(newer)[0]["messages"]], [2])
+        self.assertFalse(rt.history.deliver(newer)[0]["messages"])

@@ -31,7 +31,7 @@ final class DemandCheck {
         Fixture(boolean think) {
             if (think) {
                 phase.subscribe();
-                phase.think(1, 0, 0, true);
+                phase.think(1, true);
             }
         }
 
@@ -88,7 +88,7 @@ final class DemandCheck {
         require(f.effects.equals(List.of("wake", boundary, "suspend", "post-suspend")));
     }
 
-    private static void observeRevisionChange() throws IOException {
+    private static void observeInvalidation() throws IOException {
         var f = new Fixture(false);
         synchronized (f.monitor) {
             require(f.phase.nextPush() == null);
@@ -96,9 +96,8 @@ final class DemandCheck {
         var pull = f.demand.admit("pull", f.phase.pull(1, null));
         try {
             f.backend("capture");
-            require(!AgentDisplayDemand.sameSnapshot("A", "B", 1, 2, 2));
-            require(!AgentDisplayDemand.sameSnapshot("A", "A", 1, 3, 3));
-            require(AgentDisplayDemand.sameSnapshot("B", "B", 2, 2, 2));
+            f.phase.invalidate();
+            f.demand.check(pull);
             require(f.phase.nextPush() == null);
         } finally {
             f.demand.finish(f.monitor, pull, () -> f.backend("suspend"));
@@ -111,13 +110,14 @@ final class DemandCheck {
         var b = new Fixture(true);
         var old = a.phase.nextPush();
         var action = a.phase.admitAct(2);
-        require(!a.phase.inputCurrent(action, 4, 5, true, true));
+        a.phase.invalidate();
+        require(a.phase.current(action));
         var neighbor = b.demand.admit("neighbor", b.phase.nextPush());
         phaseChanged(() -> a.demand.admit("late", old));
         b.demand.finish(b.monitor, neighbor, () -> b.backend("suspend"));
         a.phase.finishAct(action, null);
         require(a.phase.pull(4, null).seq() == 4);
-        a.phase.think(4, 5, 5, true);
+        a.phase.think(4, true);
         b.phase.admitAct(2);
         require(b.phase.nextPush() == null && a.phase.nextPush().seq() == 5);
     }
@@ -126,7 +126,7 @@ final class DemandCheck {
         queuedPush();
         runningBackend("SF capture");
         runningBackend("PNG encode");
-        observeRevisionChange();
+        observeInvalidation();
         firstInputAndDisplayIsolation();
         System.out.println("5 demand/backend boundary scenarios passed");
     }

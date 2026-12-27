@@ -21,11 +21,11 @@ class Transport(unittest.TestCase):
     def test_separate_ready_delivery_and_failure(self):
         image = PNG + b"\0\0\0\rIHDR" + struct.pack(">II", 720, 1280)
         stream = io.BytesIO(wire({"type": "READY"}) + wire({
-            "trigger": "PUSH", "width": 720, "height": 1280, "eventRevision": 1
-        }, image) + wire({"freshnessStatus": "FAILED"}))
+            "trigger": "PUSH", "width": 720, "height": 1280, "observationId": "1", "captureStatus": "CAPTURED"
+        }, image) + wire({"captureStatus": "FAILED"}))
         self.assertEqual(read_frame(stream)[0]["type"], "READY")
         self.assertEqual(read_frame(stream)[1], image)
-        self.assertEqual(read_frame(stream)[0]["freshnessStatus"], "FAILED")
+        self.assertEqual(read_frame(stream)[0]["captureStatus"], "FAILED")
         self.assertIsNone(read_frame(stream))
 
     def test_truncated_and_oversized_frame(self):
@@ -35,7 +35,7 @@ class Transport(unittest.TestCase):
             read_frame(io.BytesIO(struct.pack(">II", 2**20, 0)))
 
     def test_reject_earlier_frame_protocols(self):
-        for protocol in (1, 2, 3, 4):
+        for protocol in (1, 2, 3, 4, 5):
             with self.subTest(protocol=protocol):
                 with self.assertRaisesRegex(ValueError, "Unsupported AgentDisplay protocol"):
                     read_frame(io.BytesIO(wire({"protocol": protocol, "type": "READY"})))
@@ -43,7 +43,7 @@ class Transport(unittest.TestCase):
     def test_reject_wrong_dimensions(self):
         image = PNG + b"\0\0\0\rIHDR" + struct.pack(">II", 1, 1)
         with self.assertRaises(ValueError):
-            read_frame(io.BytesIO(wire({"width": 720, "height": 1280}, image)))
+            read_frame(io.BytesIO(wire({"width": 720, "height": 1280, "captureStatus": "CAPTURED"}, image)))
 
     def test_unknown_input_transport_error_keeps_request_id(self):
         class Broken(Client):
@@ -53,7 +53,7 @@ class Transport(unittest.TestCase):
 
         client = Broken("adb", "device")
         with self.assertRaisesRegex(InputCommandError, "transport reset") as caught:
-            client.act({}, 1, 2, "source", phase_seq=2)
+            client.act({}, 1, 2, phase_seq=2)
         self.assertEqual(caught.exception.action_id, client.submitted)
 
     def test_reject_wrong_display_generation_and_serial(self):
@@ -83,3 +83,40 @@ class Transport(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ProtocolSix(unittest.TestCase):
+    def test_session_policy_once_and_direct_pull(self):
+        class ClientLog(Client):
+            calls = []
+            def run(self, *argv, **kwargs):
+                self.calls.append(argv)
+                op = argv[4]
+                if op == "help":
+                    return b"protocol=6"
+                scope = dict(protocol=6, generation="00000000-0000-4000-8000-000000000001", displayId=3)
+                if op == "create":
+                    return json.dumps(dict(scope, ownerToken=scope["generation"], rules=argv[-2],
+                                           capacity=int(argv[-1]), phaseSeq=1)).encode()
+                if op == "act":
+                    return json.dumps(dict(scope, actionId=argv[7], phaseSeq=4,
+                                           dispatchStatus="INPUT_FINISHED")).encode()
+                if op == "pull":
+                    image = PNG + b"\0\0\0\rIHDR" + struct.pack(">II", 720, 1280)
+                    return wire(dict(scope, requestId=argv[6], trigger="PULL", phaseSeq=4,
+                                     phase="OBSERVE", captureStatus="CAPTURED", observationId="2",
+                                     afterActionId=argv[-1], width=720, height=1280), image)
+                raise AssertionError(op)
+
+        client = ClientLog("adb", "serial")
+        h = client.create()
+        action = client.act(h, 1, 2, phase_seq=2)
+        client.pull(h, after=action["actionId"])
+        self.assertEqual([row[4] for row in client.calls], ["help", "create", "act", "pull"])
+        self.assertEqual(sum(client.policy.wire in row for row in client.calls), 1)
+        self.assertEqual(client.calls[-2][8:], ("tap", "1", "2"))
+        self.assertEqual(client.calls[-1][7:], ("5000", "4", action["actionId"]))
+
+    def test_foreign_think_blocked_before_adb(self):
+        with self.assertRaisesRegex(ValueError, "Cross-display"):
+            Client("adb", "serial").think(dict(generation="a", displayId=1),
+                                         dict(generation="b", displayId=1), push=False)

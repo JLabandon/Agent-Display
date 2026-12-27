@@ -19,22 +19,17 @@ FIXTURE = "dev.jlab.agentdisplay.tests"
 COMPONENT = FIXTURE + "/.Workload"
 
 
-def verified(frame):
+def captured(frame):
     metadata, image = frame
-    if not image or metadata.get("freshnessStatus") != "VERIFIED":
-        raise RuntimeError("Observation lacks the supported frame barrier")
+    if not image or metadata.get("captureStatus") != "CAPTURED":
+        raise RuntimeError("Observation capture failed")
     return metadata
 
 
 def launch_ready(client, handle, extras):
     client.launch(handle, COMPONENT, extras)
-    deadline = time.monotonic() + 3
-    while client.status(handle)["windowCoverage"] != "NATIVE_VIEW":
-        if time.monotonic() >= deadline:
-            raise RuntimeError("ENROLLMENT_TIMEOUT after 3s, expected NATIVE_VIEW")
-        time.sleep(.1)
-    frame = client.pull(handle)
-    verified(frame)
+    frame = client.pull(handle, phase_seq=handle["phaseSeq"])
+    captured(frame)
     return frame
 
 
@@ -55,7 +50,7 @@ class DeviceTransport:
         return self.client.observe(self.handle, phase_seq)
 
     def act(self, observation, phase_seq, kind, *payload):
-        return self.client.send_input(self.handle, observation, kind, *payload, phase_seq=phase_seq)
+        return self.client.send_input(self.handle, kind, *payload, phase_seq=phase_seq)
 
     def pull_after(self, action_id, phase_seq):
         return self.client.pull(self.handle, after=action_id, phase_seq=phase_seq)
@@ -81,9 +76,12 @@ def run(client, handle, mode, out, think_seconds, *, late_planner=False, timeout
     initial = launch_ready(client, handle, extras)
     print_json(save_frame(initial, out))
     movement_sent = False
+    completed = []
 
     def record(row):
         nonlocal movement_sent
+        if row["event"] == "round_complete":
+            completed.append((row["action"], row))
         print_json(dict(runId=run_id, displayId=handle["displayId"],
                         generation=handle["generation"], **row))
         if mode != "loop" and not movement_sent and row["event"] == "planner_started":
@@ -102,19 +100,24 @@ def run(client, handle, mode, out, think_seconds, *, late_planner=False, timeout
             return "swipe", width / 2, height - 147, width / 2, height - 294, 520
         return await asyncio.to_thread(lambda: target_center(decode(frame[1])))
 
-    runtime = Runtime(DeviceTransport(client, handle, out), plan, record,
+    class Recorder(DeviceTransport):
+        def pull_after(self, action_id, phase_seq):
+            result = super().pull_after(action_id, phase_seq)
+            print_json(save_frame(result, self.output))
+            return result
+
+    runtime = Runtime(Recorder(client, handle, out), plan, record,
                       cancel_planner=not late_planner)
-    result = asyncio.run(runtime.run(initial, subscribe=mode != "loop",
+    asyncio.run(runtime.run(initial, subscribe=mode != "loop",
                                      rounds=2 if mode == "phases" else 1,
                                      timeout=timeout if timeout is not None else max(25, 5 * think_seconds)))
-    completed = result if mode == "phases" else [result]
     events = fixture_events(client, handle["displayId"], run_id)
     for action, updated in completed:
-        print_json(save_frame(updated, out))
-        code = state_code(decode(updated[1]))
+        path = out / (handle["generation"] + "-" + updated["observationId"] + ".png")
+        code = state_code(decode(path.read_bytes()))
         kind = "swipe_ack" if action["actionType"] == "swipe" else "tap_ack"
         ack = [event for event in events if event["kind"] == kind
-               and action["dispatchNs"] <= event["guestNs"] <= updated[0]["captureStartNs"]]
+               and action["dispatchNs"] <= event["guestNs"] <= updated["captureStartNs"]]
         print_json({"oracle": {"imageState": code, "events": ack, "actionId": action["actionId"]}})
         if len(ack) != 1 or ack[0]["state"] != code:
             raise RuntimeError("Fixture ACK and screenshot state do not agree")
@@ -132,7 +135,7 @@ def run(client, handle, mode, out, think_seconds, *, late_planner=False, timeout
             if not counters.get("THINK.pushDemand.THINK"):
                 raise RuntimeError("The THINK positive control did not produce a Push")
             print_json(dict(scrollOffsets=offsets, counters=counters,
-                            pullCoveredRevision=updated[0]["interactionRevisionAtSnapshot"]))
+                            observationId=updated["observationId"]))
     return completed[-1][0]
 
 

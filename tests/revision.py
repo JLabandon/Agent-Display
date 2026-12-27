@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""R1–R8 on a protocol 5 guest. The oracle is never a planner input."""
+"""R1–R8 on a protocol 6 guest. The oracle is never a planner input."""
 import argparse
 import asyncio
 from contextlib import redirect_stdout
@@ -106,20 +106,15 @@ class Checks(Trial):
                     change = "insert" if stimulus == "compare" else stimulus
                     await asyncio.to_thread(self.stimulate, h, change)
                     if immediate or (change == "insert" and policy.name != "pull-only"
-                                     and (policy.name == "legacy" or policy.table["ADDED"] == "immediate")):
+                                     and policy.table["ADDED"] == "immediate"):
                         await asyncio.wait_for(gate.wait(), 12)
                 if stimulus in ("paint", "pass", "insert"):
                     await asyncio.sleep(.35)
             elif not gate.is_set() and md["trigger"] == "PUSH":
                 gate.set()
                 await asyncio.wait_for(discarded.wait(), 5)
-                if immediate:
-                    old = first[0]["observationId"]
-                    seq = md["phaseSeq"]
-                    result = await asyncio.to_thread(self.client.act, h, *target_center(decode(first[1])),
-                                                     old, phase_seq=seq)
-                    print_json(dict(lateGate=result))
-                    require(result["dispatchStatus"] == "STALE_OBSERVATION", "Old plan was admissible")
+                require(not any(x["event"] == "action_started" for x in trace),
+                        "Late planner dispatched input")
                 if stimulus == "temporary":
                     await asyncio.sleep(4)
             return await asyncio.to_thread(lambda: target_center(decode(image)))
@@ -127,7 +122,7 @@ class Checks(Trial):
         runtime = Runtime(Transport(self.client, h, self.out), planner, record, cancel_planner=False)
         result = asyncio.run(runtime.run(first, subscribe=policy.name != "pull-only",
                                          rounds=rounds, timeout=36))
-        outcomes = result if rounds > 1 else [result]
+        outcomes = [(row["action"], row) for row in trace if row["event"] == "round_complete"]
         events = self.events(h)
         status = self.ready(h)
         print_json(dict(oracle=events))
@@ -142,38 +137,34 @@ class Checks(Trial):
             if act and i == 0:
                 require(action["inputEventsConfirmed"] > 2, "Missing swipe")
                 continue
-            kind = "popup_ack" if stimulus == "modal" else "tap_ack"
+            kind = "popup_ack" if stimulus == "modal" else ("alternative_ack" if stimulus in ("disable", "remove") else "tap_ack")
             require(any(e["kind"] == kind and action["dispatchNs"] <= e["guestNs"]
-                        <= updated[0]["captureStartNs"] for e in events), "Missing action ACK")
+                        <= updated["captureStartNs"] for e in events), "Missing action ACK")
         messages = [m for md in entries for m in md["messages"] if m["kind"] == "MESSAGE"]
         print_json(dict(stimulus=stimulus, planners=len(entries), extraPlans=len(entries)-rounds,
-                        rounds=rounds, pushes=len(pushes), demands=demand, delivered=len(messages),
-                        stale=sum(x["action"]["knownStale"] for x in actions)))
-        if stimulus == "insert" and policy.table["ADDED"] == "defer":
-            require(any(m["kind"] == "ADDED" and m["phase"] == "THINK"
-                        for m in outcomes[0][1][0]["history"]), "Missing deferred entry")
+                        rounds=rounds, pushes=len(pushes), demands=demand, delivered=len(messages)))
+        if stimulus == "insert":
+            image = decode(result[1][1])
+            require(any(matches(image.color(x, y), (0, 0, 255))
+                        for y in range(0, 240, 8) for x in range(0, 260, 8)),
+                    "Added row absent from the next Pull")
         if stimulus in ("THINK", "ACT", "OBSERVE", "burst"):
-            require(entries[1]["captureSequence"] == first[0]["captureSequence"] + 1,
+            require(int(entries[1]["observationId"]) == int(first[0]["observationId"]) + 1,
                     "Extra screenshot before the next round")
         if immediate or policy.table["ADDED"] == "immediate":
             require(pushes and demand and discarded.is_set(), "No replacement plan")
             require(len(entries) == (3 if stimulus == "temporary" else 2), "Repeated replacement")
-            expected_kind = {"move": "MOVED", "disable": "LOST", "remove": "LOST",
-                             "modal": "BLOCKED", "temporary": "BLOCKED", "insert": "ADDED"}[stimulus]
-            require(any(expected_kind in value for value in entries[1]["changedKinds"]),
-                    "Unexpected trigger type")
-            require(outcomes[0][0]["sourceObservationId"] == entries[-1]["observationId"],
+            starts = [x for x in trace if x["event"] == "action_started"]
+            require(len(starts) == 1 and starts[0]["observationId"] == entries[-1]["observationId"],
                     "Did not execute latest observation")
-        elif stimulus == "compare" and policy.name != "selective":
-            require(not messages and len(entries) == 3, "Baseline comparison failed")
-            require(bool(pushes) == (policy.name == "legacy"), "Baseline Push mismatch")
-            if policy.name == "pull-only":
-                require(any(x["action"]["knownStale"] for x in actions), "Gate missed stale input")
         else:
             require(not pushes and demand == 0 and len(entries) == rounds and len(actions) == rounds,
                     "Unexpected observation or inference")
-            require(outcomes[0][0]["sourceObservationId"] == first[0]["observationId"], "Old tap lost")
-        if stimulus in ("THINK", "ACT", "OBSERVE", "temporary", "compare", "burst") and policy.name == "selective":
+        if stimulus in ("modal", "temporary"):
+            path = self.out / (h["generation"] + "-" + entries[1]["observationId"] + ".png")
+            require(decode(path.read_bytes()).rows != decode(first[1]).rows,
+                    "Modal Push repeated the old pixels")
+        if stimulus in ("THINK", "ACT", "OBSERVE", "temporary", "compare", "burst"):
             expected = 2 if stimulus == "burst" else 1
             require(len(messages) == expected and all(m["text"] == f"notice-{slot}" and
                     m["phase"] == (stimulus if stimulus in ("ACT", "OBSERVE") else "THINK")
@@ -189,7 +180,7 @@ class Checks(Trial):
                 swipe = outcomes[0][0]
                 require(swipe["dispatchNs"] <= show[0] < hide[0] <= swipe["dispatchEndNs"],
                         "Message outside swipe")
-            pixels = decode((self.out / (entries[1]["observationId"] + ".png")).read_bytes())
+            pixels = decode((self.out / (h["generation"] + "-" + entries[1]["observationId"] + ".png")).read_bytes())
             require(not any(matches(pixels.color(x, y), (249, 115, 22))
                             for y in range(0, pixels.height, 8) for x in range(0, pixels.width, 8)),
                     "Live feedback still visible")
@@ -209,7 +200,7 @@ def scenarios(case):
     if case == "R7":
         return [(selective, "insert"), (Policy("selective", ("ADDED=immediate",)), "insert")]
     if case == "R8":
-        return [(Policy(name), "compare") for name in ("legacy", "selective", "pull-only")]
+        return [(Policy(name), "compare") for name in ("selective", "pull-only")]
     if case == "R6":
         return [(Policy("selective", capacity=2), "burst")]
     return [(selective, s) for s in {

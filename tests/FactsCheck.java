@@ -16,24 +16,20 @@ public class FactsCheck {
         var old = List.of(base);
         var added = List.of(new Layer(1, 0, 0, base.touch(), Map.of(7, a, 9, b)));
         check(compare(old, added).equals(java.util.EnumSet.of(Kind.ADDED)));
-        check(equivalent(old, added, 10, 10));
-        check(!equivalent(old, added, 50, 50));
         check(compare(old, old).isEmpty());
         check(compare(added, old).contains(Kind.LOST));
         var disabled = List.of(new Layer(1, 0, 0, base.touch(),
                 Map.of(7, new Target(7, 0, 0, 0, 20, 20))));
         check(compare(old, disabled).contains(Kind.LOST));
-        check(!equivalent(old, disabled, 10, 10));
         var shifted = List.of(new Layer(1, 0, 0, base.touch(),
                 Map.of(7, new Target(7, 1, 0, 0, 11, 20))));
-        check(compare(old, shifted).isEmpty() && !equivalent(old, shifted, 15, 10));
+        check(compare(old, shifted).isEmpty());
         var replaced = List.of(new Layer(2, 0, 0, base.touch(), base.targets()));
-        check(!equivalent(old, replaced, 10, 10));
+        check(compare(old, replaced).contains(Kind.LOST));
         check(compare(old, List.of(new Layer(1, 11, 0, base.touch(), base.targets()))).contains(Kind.MOVED));
         check(compare(old, List.of(new Layer(1, 9, 0, base.touch(), base.targets()))).isEmpty());
         var overlay = new Layer(2, 0, 0, (x,y) -> x < 30, Map.of());
         check(compare(old, List.of(overlay, base)).contains(Kind.BLOCKED));
-        check(!equivalent(old, List.of(overlay, base), 10, 10));
         check(compare(old, List.of(new Layer(2, 0, 0, (x,y) -> false, Map.of()), base)).isEmpty());
         var ring = new AgentDisplayFacts("0222110", 2);
         var second = new AgentDisplayFacts("0222110", 2);
@@ -41,6 +37,17 @@ public class FactsCheck {
         for (int i = 1; i <= 3; i++) ring.retain(i, 1, 7, "ACT", Kind.MESSAGE, "x");
         check(ring.watermark == 3 && ring.evicted == 1 && ring.history.getFirst().id() == 2);
         check(second.watermark == 0 && second.history.isEmpty());
-        System.out.println("Fact classification, route equivalence and history isolation passed");
+        var live = new AgentDisplayWindowEpoch(3);
+        var text = Map.of(4, "feedback");
+        for (String stage : List.of("THINK", "ACT", "OBSERVE")) {
+            check(live.updateMessages(text, second, 1, stage));
+            check(!live.updateMessages(text, second, 2, stage));
+            check(!live.updateMessages(Map.of(), second, 3, stage));
+            check(second.history.getLast().phase().equals(stage));
+        }
+        live.retire();
+        check(!live.updateMessages(text, second, 4, "THINK"));
+        check(second.watermark == 3 && second.evicted == 1);
+        System.out.println("Classification and message tail passed");
     }
 }

@@ -6,7 +6,7 @@ import subprocess
 
 BUFFER = "AgentDisplay#bufferProduced"
 REGULAR = "AgentDisplay#regularQueue"
-CAPTURE = "AgentDisplay#captureBound"
+CAPTURE = "AgentDisplay#captureRequested"
 SKIP = "AgentDisplay#skipRegularOutput"
 MARKERS = (BUFFER, REGULAR, CAPTURE, SKIP)
 

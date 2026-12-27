@@ -47,7 +47,7 @@ class Runtime:
         self.settlement_timeout = settlement_timeout
         self.clock = clock
         self.history = History()
-        self.inbox = asyncio.Queue(maxsize=64)
+        self.inbox = asyncio.Queue(maxsize=2)
         self.tasks = set()
         self.plans = {}
         self.pending_input = None
@@ -56,7 +56,7 @@ class Runtime:
         self.capture_sequence = -1
         self.current = None
         self.planned_epoch = -1
-        self.baseline = self.cursor = self.head = 0
+        self.scope = None
         self.ready = False
 
     def log(self, event, **fields):
@@ -88,25 +88,27 @@ class Runtime:
 
     def accept(self, frame):
         metadata, image = frame
-        if not image or metadata.get("freshnessStatus") != "VERIFIED":
-            raise RuntimeError("Observation lacks required evidence")
-        if metadata["captureSequence"] <= self.capture_sequence:
+        scope = (metadata["generation"], metadata["displayId"])
+        if self.scope is not None and self.scope != scope:
+            raise ValueError("Cross-session observation")
+        if not image or metadata.get("captureStatus") != "CAPTURED":
+            raise RuntimeError("Observation capture failed")
+        sequence = int(metadata["observationId"])
+        if sequence <= self.capture_sequence:
             return False
-        if metadata["interactionRevisionAtSnapshot"] < self.head:
-            return False
+        self.scope = scope
         self.invalidate()
         self.current = frame
-        self.capture_sequence = metadata["captureSequence"]
+        self.capture_sequence = sequence
         self.log("snapshot_accepted", epoch=self.epoch, phaseSeq=metadata["phaseSeq"],
-                 sequence=self.capture_sequence, revision=metadata["interactionRevisionAtSnapshot"],
                  observationId=metadata["observationId"], trigger=metadata.get("trigger"))
         return True
 
     def maybe_plan(self):
         if (self.phase != "THINK" or not self.ready or self.pending_input is not None
-                or self.current is None or self.cursor < self.head or self.planned_epoch == self.epoch):
+                or self.current is None or self.planned_epoch == self.epoch):
             return
-        if len(self.plans) >= self.inbox.maxsize:
+        if len(self.plans) >= 8:
             raise RuntimeError("Too many outstanding plans")
         epoch = self.planned_epoch = self.epoch
         job = self.spawn(self.plan(epoch, self.phase_seq, self.current))
@@ -121,8 +123,7 @@ class Runtime:
             frame = self.history.deliver(frame)
             self.log("planner_started", epoch=epoch, phaseSeq=phase_seq, observationId=observation,
                      messageIds=[item["id"] for item in frame[0]["messages"]],
-                     watermark=self.history.cursor, missedHistory=frame[0]["missedHistory"],
-                     revision=frame[0]["interactionRevisionAtSnapshot"])
+                     watermark=self.history.cursor, missedHistory=frame[0]["missedHistory"])
             decision = tuple(await self.planner(epoch, frame))
             if len(decision) == 2 and not isinstance(decision[0], str):
                 kind, payload = "tap", decision
@@ -156,65 +157,33 @@ class Runtime:
     async def start_think(self, subscribe):
         metadata = self.current[0]
         control = await self.device_call(self.transport.think, metadata, subscribe)
-        baseline = metadata["interactionRevisionAtSnapshot"]
-        if (control["phase"] != "THINK" or control["phaseSeq"] != self.phase_seq + 1
-                or control["observationId"] != metadata["observationId"]
-                or control["baselineRevision"] != baseline or control["headRevision"] < baseline):
-            raise RuntimeError("THINK baseline does not match the accepted observation")
+        if control["phase"] != "THINK" or control["phaseSeq"] != self.phase_seq + 1:
+            raise RuntimeError("Wrong THINK phase")
         self.phase, self.phase_seq = "THINK", control["phaseSeq"]
-        self.baseline = self.cursor = baseline
-        self.head = control["headRevision"]
         self.ready = not subscribe
-        self.log("think_started", phaseSeq=self.phase_seq, baselineRevision=baseline,
-                 headRevision=self.head, observationId=metadata["observationId"])
+        self.log("think_started", phaseSeq=self.phase_seq, observationId=metadata["observationId"])
 
     def receive_push(self, frame):
         metadata, image = frame
         seq = metadata["phaseSeq"]
-        if metadata.get("type") == "READY":
-            raise RuntimeError("Duplicate subscription handshake")
-        if seq < self.phase_seq:
-            self.log("obsolete_push", phaseSeq=seq, currentPhaseSeq=self.phase_seq)
+        if seq < self.phase_seq or self.pending_input is not None:
+            self.log("obsolete_push", phaseSeq=seq)
             return
         if self.phase != "THINK" or seq != self.phase_seq or metadata["phase"] != "THINK":
             raise RuntimeError("Unexpected Push phase")
         if metadata.get("type") == "THINK_READY":
-            if (self.ready or image or metadata["baselineRevision"] != self.baseline
-                    or metadata["headRevision"] < self.head):
-                raise RuntimeError("Invalid THINK_READY")
-            self.head = metadata["headRevision"]
+            if self.ready or image:
+                raise RuntimeError("Bad THINK handshake")
             self.ready = True
-            self.log("think_ready", phaseSeq=seq, baselineRevision=self.baseline, head=self.head)
-            return
-        revision = metadata["eventRevision"]
-        if not self.ready or revision != self.cursor + 1:
-            raise RuntimeError(f"Push event gap from {self.cursor} to {revision}")
-        self.cursor = revision
-        self.head = max(self.head, metadata["headRevision"])
-        self.log("push_received", phaseSeq=seq, eventRevision=revision,
-                 status=metadata["freshnessStatus"], reason=metadata.get("error"),
-                 snapshotRevision=metadata.get("interactionRevisionAtSnapshot"),
-                 headRevision=self.head)
-        if not image:
-            reason = metadata.get("error")
-            if reason != "SUPERSEDED" or metadata["headRevision"] <= revision:
-                raise RuntimeError(reason or "Push observation failed")
-            if self.current is None or self.current[0]["interactionRevisionAtSnapshot"] < self.head:
+            if metadata["pending"]:
                 self.invalidate()
+            self.log("think_ready", phaseSeq=seq)
             return
-        snapshot = metadata["interactionRevisionAtSnapshot"]
-        if snapshot < revision:
-            raise RuntimeError("Push image precedes its event")
+        if not self.ready or metadata.get("trigger") != "PUSH":
+            raise RuntimeError("Unexpected Push packet")
+        self.log("push_received", phaseSeq=seq)
         if not self.accept(frame):
-            latest = self.current[0]["interactionRevisionAtSnapshot"] if self.current else -1
-            if latest < revision and snapshot >= self.head:
-                raise RuntimeError("Out-of-order Push capture")
-            if self.current is not None and latest < self.head:
-                self.invalidate()
-            self.log("obsolete_snapshot", phaseSeq=seq, eventRevision=revision,
-                     captureSequence=metadata["captureSequence"], headRevision=self.head)
-        if self.current and snapshot > self.head:
-            self.head = snapshot
+            self.log("obsolete_snapshot", phaseSeq=seq)
 
     async def complete_action(self, pending):
         try:
@@ -243,13 +212,14 @@ class Runtime:
             self.log("session_stop_unconfirmed", reason=str(error))
 
     async def run(self, initial, *, subscribe, timeout=25, rounds=1):
-        completed = []
+        completed = 0
         stop_requested = False
         self.expires = self.clock() + timeout
         try:
             if rounds < 1 or initial[0]["phase"] != "OBSERVE" or not self.accept(initial):
                 raise RuntimeError("Invalid initial observation")
             self.phase_seq = initial[0]["phaseSeq"]
+            del initial
             if subscribe:
                 self.spawn(self.read_stream(min(120, max(1, int(timeout) + 1))))
                 kind, payload = await self.receive()
@@ -287,29 +257,17 @@ class Runtime:
                         frame = await self.take_observation(value)
                         if not self.accept(frame):
                             raise RuntimeError("Post-action observation lacks current evidence")
-                        completed.append((value, frame))
-                        if len(completed) == rounds:
+                        completed += 1
+                        self.log("round_complete", action=value,
+                                 observationId=frame[0]["observationId"],
+                                 captureStartNs=frame[0].get("captureStartNs"))
+                        if completed == rounds:
                             # Let the guest record the explicit stop while the subscription is open.
                             stop_requested = True
                             await self.stop_session()
-                            return completed[0] if rounds == 1 else completed
+                            return value, frame
+                        del frame
                         await self.start_think(subscribe)
-                    elif status == "STALE_OBSERVATION":
-                        revision = max(self.head, value["interactionRevisionAtGate"])
-                        if subscribe and value.get("gateReason") != "UNPROVEN_ROUTE":
-                            if (self.current and self.current[0]["interactionRevisionAtSnapshot"] >= revision
-                                    and self.current[0]["observationId"] != value["sourceObservationId"]):
-                                continue
-                            if revision <= self.cursor:
-                                raise RuntimeError("STALE_OBSERVATION without a successor")
-                            self.head = max(self.head, revision)
-                            self.invalidate()
-                        else:
-                            observed = await self.device_call(self.transport.observe, self.phase_seq)
-                            frame = await self.take_observation(observed)
-                            if not self.accept(frame):
-                                raise RuntimeError("Refresh observation lacks current evidence")
-                            await self.start_think(subscribe)
                     else:
                         self.log("terminal_input", outcome=status, actionId=value.get("actionId"))
                         raise RuntimeError("Input failed: " + status)
