@@ -62,7 +62,7 @@ index d25bb6a..ca191b0 100644
      DisplayId getId() const;
  
 diff --git a/services/surfaceflinger/SurfaceFlinger.cpp b/services/surfaceflinger/SurfaceFlinger.cpp
-index c448169..f28280f 100644
+index c448169..abce869 100644
 --- a/services/surfaceflinger/SurfaceFlinger.cpp
 +++ b/services/surfaceflinger/SurfaceFlinger.cpp
 @@ -3067,6 +3067,11 @@ SurfaceFlinger::RefreshArgsPartition SurfaceFlinger::addOutputsToRefreshArgs(
@@ -87,3 +87,41 @@ index c448169..f28280f 100644
              refreshArgs.outputs.push_back(display->getCompositionDisplay());
          }
      }
+@@ -8030,6 +8036,37 @@ SurfaceFlinger::setScreenshotSnapshotsAndDisplayState(ScreenshotArgs& args,
+                     return base::unexpected<status_t>(layersResult.error());
+                 }
+                 args.layers = std::move(layersResult.value());
++                // Read only the copies selected by this display capture. The test sets both
++                // filters after creating its window. Never log layer names or pixel data.
++                if (SFTRACE_ENABLED() && args.snapshotRequest.layerStack &&
++                    std::holds_alternative<sp<IBinder>>(args.captureTypeVariant) &&
++                    base::GetBoolProperty("ro.debuggable", false)) {
++                    const int stack = base::GetIntProperty("debug.sf.ad_stack", -1);
++                    const int target = base::GetIntProperty("debug.sf.ad_layer", -1);
++                    if (stack > 0 && target > 0 &&
++                        args.snapshotRequest.layerStack->id == static_cast<uint32_t>(stack)) {
++                        // This lambda runs serially on the SF main thread.
++                        static uint64_t sequence = 0;
++                        const uint64_t shot = ++sequence;
++                        for (const auto& entry : args.layers) {
++                            const auto& snap = *entry.second->mSnapshot;
++                            if (static_cast<int64_t>(snap.sequence) != target ||
++                                snap.outputFilter.layerStack != *args.snapshotRequest.layerStack ||
++                                !snap.isVisible || snap.isSecure || snap.hasProtectedContent ||
++                                !snap.externalTexture) {
++                                continue;
++                            }
++                            const auto& input = snap.externalTexture->getBuffer();
++                            if (input) {
++                                SFTRACE_FORMAT_INSTANT(
++                                        "AgentDisplay#captureInput shot=%" PRIu64
++                                        " d=%d l=%d f=%" PRIu64 " b=%" PRIu64,
++                                        shot, stack, target, static_cast<uint64_t>(snap.frameNumber),
++                                        static_cast<uint64_t>(input->getId()));
++                            }
++                        }
++                    }
++                }
+                 args.hasProtectedLayer = layersHasProtectedLayer(args.layers);
+                 const bool hasProtectedOrDisallowedSecureLayers = args.hasProtectedLayer ||
+                         (!args.isSecure && layersHasSecureLayer(args.layers));

@@ -144,3 +144,29 @@ done
 Omit `--mode` to test the default. Use `--display VD` or `--display AD-ALWAYS`
 without a mode for control captures. Compare the first image with the fixture
 events. Count extra W2 buffers between production and the reply separately.
+
+### Inspect the captured input (debug builds only)
+
+Pass `--pause` to the single-session test. After its initial Pull, identify
+the test display stack and the exact Workload buffer layer using
+`adb -s "$DEVICE_SERIAL" shell dumpsys SurfaceFlinger`. Check the session
+display and window identity. Skip unidentifiable or ambiguous traces.
+In another terminal set both positive filters for this test only:
+
+```sh
+adb -s "$DEVICE_SERIAL" shell setprop debug.sf.ad_stack "$STACK"
+adb -s "$DEVICE_SERIAL" shell setprop debug.sf.ad_layer "$LAYER"
+adb -s "$DEVICE_SERIAL" shell perfetto --txt -c - -o /data/misc/perfetto-traces/ad-sync \
+  < configs/agentdisplay-perfetto.pbtxt
+```
+
+Resume the test while tracing. After capture reset both properties to -1.
+The filters default to disabled. No diagnostic layer walk runs without
+active SF tracing and a matching display. Secure and protected layers are
+excluded. Join `markerBound`, `bufferProduced`, `transactionCommitted` and
+`drawn` by display, layer, producer and frame. `captureInput` records the SF
+shot sequence, stack, layer, selected frame and input buffer (`shot d l f b`).
+Use one outstanding capture at a time and match its snapshot interval.
+The output screenshot buffer ID belongs to a different allocation.
+Treat missing or ambiguous attribution as unknown. Report frame order and
+pixel correctness separately, including failed attempts.

@@ -35,3 +35,16 @@ class DrawSyncTests(unittest.TestCase):
         self.assertLess(callback.index("queue.mergeWithNextTransaction(marker, frame)"),
                         callback.index("return produced ->"))
         self.assertNotIn("marker.apply(", callback)
+
+    def test_snapshot_filter_precedes_iteration(self):
+        source = (PATCHES / "frameworks-native.patch").read_text()
+        block = source.split("args.layers = std::move(layersResult.value());", 1)[1]
+        loop = block.index("for (const auto& entry : args.layers)")
+        for guard in ("SFTRACE_ENABLED()", "ro.debuggable", "debug.sf.ad_stack",
+                      "debug.sf.ad_layer", "stack > 0 && target > 0", "layerStack->id"):
+            self.assertIn(guard, block[:loop])
+        selected = block[loop:block.index("AgentDisplay#captureInput")]
+        for field in ("entry.second->mSnapshot", "snap.sequence", "snap.isVisible",
+                      "snap.isSecure", "snap.hasProtectedContent", "snap.externalTexture"):
+            self.assertIn(field, selected)
+        self.assertNotIn("entry.first", selected)
