@@ -1,9 +1,9 @@
 diff --git a/core/java/android/view/AgentDisplayViewPolicy.java b/core/java/android/view/AgentDisplayViewPolicy.java
 new file mode 100644
-index 0000000..0c073c8
+index 0000000..7a08eee
 --- /dev/null
 +++ b/core/java/android/view/AgentDisplayViewPolicy.java
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,49 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -28,7 +28,24 @@ index 0000000..0c073c8
 +        return live && !editable && !input && !transformed && !secure;
 +    }
 +
++    static boolean needsMarker(boolean requested, boolean committed) {
++        return requested && committed;
++    }
++
 +    static class Completion {
++        // Only the owning ViewRoot handler delivers these two signals.
++        private boolean mProduced;
++        private boolean mCommitted;
++
++        final String signal(boolean commit, boolean produced, boolean current) {
++            if (isDone()) return null;
++            if (!current) return "PRODUCER_CHANGED";
++            if (commit) mCommitted = true;
++            else if (!produced) return "NO_BUFFER";
++            else mProduced = true;
++            return mProduced && mCommitted ? "DRAWN" : null;
++        }
++
 +        private final java.util.concurrent.atomic.AtomicBoolean mDone =
 +                new java.util.concurrent.atomic.AtomicBoolean();
 +
@@ -38,10 +55,10 @@ index 0000000..0c073c8
 +}
 diff --git a/core/java/android/view/AgentDisplayViewState.java b/core/java/android/view/AgentDisplayViewState.java
 new file mode 100644
-index 0000000..0801769
+index 0000000..af2aaab
 --- /dev/null
 +++ b/core/java/android/view/AgentDisplayViewState.java
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,161 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -81,6 +98,8 @@ index 0000000..0801769
 +    static final class Reply extends AgentDisplayViewPolicy.Completion {
 +        private final ParcelFileDescriptor mDescriptor;
 +        volatile Runnable onComplete;
++        boolean committedMode;
++        long frameEpoch;
 +
 +        Reply(ParcelFileDescriptor descriptor) {
 +            mDescriptor = descriptor;
@@ -406,10 +425,10 @@ index 959a4f3..2e62908 100644
              mGhostView.invalidate(true);
              return;
 diff --git a/core/java/android/view/ViewRootImpl.java b/core/java/android/view/ViewRootImpl.java
-index fa1c190..7697c30 100644
+index fa1c190..9e2854f 100644
 --- a/core/java/android/view/ViewRootImpl.java
 +++ b/core/java/android/view/ViewRootImpl.java
-@@ -2467,6 +2467,101 @@ public final class ViewRootImpl implements ViewParent,
+@@ -2467,6 +2467,107 @@ public final class ViewRootImpl implements ViewParent,
          mInsetsController.onControlsChanged(controls);
      }
  
@@ -424,6 +443,12 @@ index fa1c190..7697c30 100644
 +    private long mAgentStructureSourceNs;
 +    private volatile int mAgentProducerSerial;
 +    private AgentDisplayViewState.Reply mAgentPendingFrame;
++    // Remains set after the pending request has been handed to HWUI.
++    private AgentDisplayViewState.Reply mAgentActiveFrame;
++
++    private void cancelAgentFrame(String reason) {
++        if (mAgentActiveFrame != null) mAgentActiveFrame.send(reason);
++    }
 +    private boolean mAgentStructureScheduled;
 +    private String mAgentLastStructure;
 +    private final Runnable mAgentStructureSnapshot = () -> {
@@ -511,7 +536,7 @@ index fa1c190..7697c30 100644
      private final DisplayListener mDisplayListener = new DisplayListener() {
          @Override
          public void onDisplayChanged(int displayId) {
-@@ -2474,6 +2569,12 @@ public final class ViewRootImpl implements ViewParent,
+@@ -2474,6 +2575,12 @@ public final class ViewRootImpl implements ViewParent,
                  Slog.i(mTag, "Received onDisplayChanged - " + mView);
              }
              if (mView != null && mDisplay.getDisplayId() == displayId) {
@@ -524,7 +549,7 @@ index fa1c190..7697c30 100644
                  final int oldDisplayState = mAttachInfo.mDisplayState;
                  final int newDisplayState = mDisplay.getState();
                  if (mExtraDisplayListenerLogging) {
-@@ -2531,6 +2632,12 @@ public final class ViewRootImpl implements ViewParent,
+@@ -2531,6 +2638,12 @@ public final class ViewRootImpl implements ViewParent,
  
          // Get new instance of display based on current display adjustments. It may be updated later
          // if moving between the displays also involved a configuration change.
@@ -537,15 +562,33 @@ index fa1c190..7697c30 100644
          updateInternalDisplay(displayId, mView.getResources());
          mImeFocusController.onMovedToDisplay();
          mAttachInfo.mDisplayState = mDisplay.getState();
-@@ -2854,6 +2961,7 @@ public final class ViewRootImpl implements ViewParent,
+@@ -2852,8 +2965,12 @@ public final class ViewRootImpl implements ViewParent,
+         // If the SurfaceControl has been updated, destroy and recreate the BBQ to reset the BQ and
+         // BBQ states.
          if (mBlastBufferQueue != null) {
-             mBlastBufferQueue.destroy();
+-            mBlastBufferQueue.destroy();
++            cancelAgentFrame("PRODUCER_CHANGED");
++            synchronized (mBlastBufferQueue) {
++                mBlastBufferQueue.destroy();
++            }
          }
 +        mAgentProducerSerial++;
          mBlastBufferQueue = new BLASTBufferQueue(mTag, true /* updateDestinationFrame */);
          // If we create and destroy BBQ without recreating the SurfaceControl, we can end up
          // queuing buffers on multiple apply tokens causing out of order buffer submissions. We
-@@ -4291,6 +4399,7 @@ public final class ViewRootImpl implements ViewParent,
+@@ -2932,7 +3049,10 @@ public final class ViewRootImpl implements ViewParent,
+         mSurfaceControl.release();
+ 
+         if (mBlastBufferQueue != null) {
+-            mBlastBufferQueue.destroy();
++            cancelAgentFrame("PRODUCER_CHANGED");
++            synchronized (mBlastBufferQueue) {
++                mBlastBufferQueue.destroy();
++            }
+             mBlastBufferQueue = null;
+         }
+ 
+@@ -4291,6 +4411,7 @@ public final class ViewRootImpl implements ViewParent,
                  || mAttachInfo.mRecomputeGlobalAttributes;
          if (didLayout) {
              performLayout(lp, mWidth, mHeight);
@@ -553,7 +596,7 @@ index fa1c190..7697c30 100644
  
              // By this point all views have been sized and positioned
              // We can compute the transparent area
-@@ -5545,6 +5654,128 @@ public final class ViewRootImpl implements ViewParent,
+@@ -5545,6 +5666,189 @@ public final class ViewRootImpl implements ViewParent,
          });
      }
  
@@ -576,6 +619,7 @@ index fa1c190..7697c30 100644
 +            }
 +            if ("unwatch".equals(command[1])) {
 +                if (mAgentStructureEpoch == epoch) {
++                    cancelAgentFrame("WINDOW_GONE");
 +                    mAgentWatchedDisplay = Display.INVALID_DISPLAY;
 +                    mAgentLastStructure = null;
 +                    mAgentExternalProducer = true;
@@ -595,6 +639,7 @@ index fa1c190..7697c30 100644
 +                    reply.send("OLD_EPOCH");
 +                    return;
 +                }
++                cancelAgentFrame("WINDOW_GONE");
 +                mAgentWatchedDisplay = displayId;
 +                mAgentStructureEpoch = epoch;
 +                mAgentStructureSequence = 0;
@@ -609,7 +654,9 @@ index fa1c190..7697c30 100644
 +                reply.send("ENROLLMENT_PENDING");
 +                return;
 +            }
-+            if (!"frame".equals(command[1])) {
++            reply.frameEpoch = epoch;
++            reply.committedMode = "frame".equals(command[1]);
++            if (!reply.committedMode && !"frameProduced".equals(command[1])) {
 +                reply.send("DENIED");
 +                return;
 +            }
@@ -619,16 +666,19 @@ index fa1c190..7697c30 100644
 +                reply.send("UNSUPPORTED");
 +                return;
 +            }
-+            if (mAgentPendingFrame != null) {
++            if (mAgentPendingFrame != null
++                    || (mAgentActiveFrame != null && !mAgentActiveFrame.isDone())) {
 +                reply.send("FRAME_BUSY");
 +                return;
 +            }
 +            mAgentFrameRequests++;
++            if (reply.committedMode) mAgentActiveFrame = reply;
 +            mAgentPendingFrame = reply;
 +            final Runnable timeout = () -> reply.send("TIMEOUT");
 +            reply.onComplete = () -> mHandler.post(() -> {
 +                mHandler.removeCallbacks(timeout);
 +                if (mAgentPendingFrame == reply) mAgentPendingFrame = null;
++                if (mAgentActiveFrame == reply) mAgentActiveFrame = null;
 +                mAgentFrameRequests--;
 +            });
 +            mHandler.postDelayed(timeout, 1100);
@@ -656,6 +706,9 @@ index fa1c190..7697c30 100644
 +        final int producer = mAgentProducerSerial;
 +        final boolean requested = reply != null && !reply.isDone();
 +        if (!requested && !trace) return;
++        final BLASTBufferQueue queue = mBlastBufferQueue;
++        final boolean bind = AgentDisplayViewPolicy.needsMarker(requested,
++                requested && reply.committedMode);
 +        registerRtFrameCallback(new FrameDrawingCallback() {
 +            @Override
 +            public void onFrameDraw(long frame) {}
@@ -667,14 +720,65 @@ index fa1c190..7697c30 100644
 +                    if (requested) reply.send("NO_SURFACE");
 +                    return null;
 +                }
++                if (bind) {
++                    if (reply.isDone()) return null;
++                    try (Transaction marker = new Transaction()) {
++                        marker.addTransactionCommittedListener(Runnable::run, () -> {
++                            if (trace) traceFrame("transactionCommitted", frame);
++                            mHandler.post(() -> signal(true, false, frame));
++                        });
++                        // HWUI waits for this callback before swapping. Never post the merge.
++                        boolean late;
++                        synchronized (queue) {
++                            late = reply.isDone() || frame <= 0 || queue.mNativeObject == 0
++                                    || producer != mAgentProducerSerial
++                                    || queue.getLastAcquiredFrameNum() >= frame;
++                            if (!late) queue.mergeWithNextTransaction(marker, frame);
++                        }
++                        if (late) {
++                            if (trace) traceFrame("markerRejected", frame);
++                            reply.send("NO_SURFACE");
++                            return null;
++                        }
++                        if (trace) traceFrame("markerBound", frame);
++                    } catch (RuntimeException failure) {
++                        reply.send("NO_SURFACE");
++                        return null;
++                    }
++                }
 +                return produced -> {
 +                    if (trace && produced) {
 +                        Trace.instant(Trace.TRACE_TAG_VIEW, "AgentDisplay#bufferProduced d=" + display
 +                                + " l=" + layer + " p=" + producer + " f=" + frame);
 +                    }
-+                    if (requested) reply.send(producer != mAgentProducerSerial
++                    if (bind) {
++                        mHandler.post(() -> signal(false, produced, frame));
++                    } else if (requested) reply.send(producer != mAgentProducerSerial
 +                            ? "PRODUCER_CHANGED" : produced ? "DRAWN" : "NO_BUFFER");
 +                };
++            }
++
++            private void traceFrame(String event, long frame) {
++                Trace.instant(Trace.TRACE_TAG_VIEW, "AgentDisplay#" + event + " d=" + display
++                        + " l=" + layer + " p=" + producer + " f=" + frame);
++            }
++
++            private void signal(boolean commit, boolean produced, long frame) {
++                final boolean sameQueue = queue == mBlastBufferQueue && queue.mNativeObject != 0
++                        && producer == mAgentProducerSerial;
++                final boolean current = sameQueue && mAgentActiveFrame == reply
++                        && mAdded && mSurface.isValid()
++                        && mSurfaceControl.isValid() && mAgentWatchedDisplay == display
++                        && mAgentStructureEpoch == reply.frameEpoch;
++                final String result = reply.signal(commit, produced, current);
++                if (result != null) {
++                    if (trace && "DRAWN".equals(result)) traceFrame("drawn", frame);
++                    reply.send(result);
++                }
++                // A no-buffer marker may commit during cleanup. Fail the reply first.
++                if (!commit && !produced && sameQueue) {
++                    queue.applyPendingTransactions(frame);
++                }
 +            }
 +        });
 +    }
@@ -682,7 +786,7 @@ index fa1c190..7697c30 100644
      private boolean performDraw(@Nullable SurfaceSyncGroup surfaceSyncGroup) {
          mLastPerformDrawSkippedReason = null;
          if (mAttachInfo.mDisplayState == Display.STATE_OFF && !mReportNextDraw) {
-@@ -5559,6 +5790,19 @@ public final class ViewRootImpl implements ViewParent,
+@@ -5559,6 +5863,19 @@ public final class ViewRootImpl implements ViewParent,
              return false;
          }
  
@@ -702,7 +806,7 @@ index fa1c190..7697c30 100644
          if (mLastDrawScreenOff) {
              logAndTrace("Resumed drawing after screen turned on");
              mLastDrawScreenOff = false;
-@@ -5571,6 +5815,11 @@ public final class ViewRootImpl implements ViewParent,
+@@ -5571,6 +5888,11 @@ public final class ViewRootImpl implements ViewParent,
          Trace.traceBegin(Trace.TRACE_TAG_VIEW, "draw-" + mTag);
  
          addFrameCommitCallbackIfNeeded();
@@ -714,7 +818,7 @@ index fa1c190..7697c30 100644
  
          boolean usingAsyncReport;
  
-@@ -10105,6 +10354,10 @@ public final class ViewRootImpl implements ViewParent,
+@@ -10105,6 +10427,10 @@ public final class ViewRootImpl implements ViewParent,
      public void dump(String prefix, PrintWriter writer) {
          String innerPrefix = prefix + "  ";
          writer.println(prefix + "ViewRoot:");
@@ -725,10 +829,11 @@ index fa1c190..7697c30 100644
          writer.println(innerPrefix + "mAdded=" + mAdded);
          writer.println(innerPrefix + "mRemoved=" + mRemoved);
          writer.println(innerPrefix + "mStopped=" + mStopped);
-@@ -10329,6 +10582,10 @@ public final class ViewRootImpl implements ViewParent,
+@@ -10329,6 +10655,11 @@ public final class ViewRootImpl implements ViewParent,
              mInsetsController.onControlsChanged(null);
  
              mAdded = false;
++            cancelAgentFrame("WINDOW_GONE");
 +            if (mAgentPendingFrame != null) mAgentPendingFrame.send("WINDOW_GONE");
 +            mAgentWatchedDisplay = Display.INVALID_DISPLAY;
 +            mHandler.removeCallbacks(mAgentStructureSnapshot);
@@ -736,7 +841,7 @@ index fa1c190..7697c30 100644
              AnimationHandler.removeRequestor(this);
          }
          handleSyncRequestWhenNoAsyncDraw(mActiveSurfaceSyncGroup, mHasPendingTransactions,
-@@ -12010,6 +12267,14 @@ public final class ViewRootImpl implements ViewParent,
+@@ -12010,6 +12341,14 @@ public final class ViewRootImpl implements ViewParent,
          @Override
          public void executeCommand(String command, String parameters, ParcelFileDescriptor out) {
              final ViewRootImpl viewAncestor = mViewAncestor.get();
@@ -1412,10 +1517,10 @@ index 0000000..41f6172
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayService.java b/services/core/java/com/android/server/display/AgentDisplayService.java
 new file mode 100644
-index 0000000..90c4e3a
+index 0000000..0c4f33b
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayService.java
-@@ -0,0 +1,1530 @@
+@@ -0,0 +1,1541 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -1560,6 +1665,7 @@ index 0000000..90c4e3a
 +        final int user;
 +        final AgentDisplayFacts facts;
 +        final boolean suspend;
++        final boolean committedMode;
 +        final ReentrantLock producer = new ReentrantLock(true);
 +        String latest;
 +        final AgentDisplayPhase phase = new AgentDisplayPhase();
@@ -1581,7 +1687,7 @@ index 0000000..90c4e3a
 +        String lastError = "";
 +
 +        Session(DisplayDevice device, int logicalId, Control control, String generation,
-+                String token, int user, boolean suspend, AgentDisplayFacts facts) {
++                String token, int user, boolean suspend, boolean committedMode, AgentDisplayFacts facts) {
 +            this.facts = facts;
 +            this.device = device;
 +            this.logicalId = logicalId;
@@ -1590,6 +1696,7 @@ index 0000000..90c4e3a
 +            this.token = token;
 +            this.user = user;
 +            this.suspend = suspend;
++            this.committedMode = committedMode;
 +        }
 +    }
 +
@@ -1897,7 +2004,7 @@ index 0000000..90c4e3a
 +                        @Override
 +                        public void onHelp() {
 +                            getOutPrintWriter().println("protocol=" + PROTOCOL);
-+                            getOutPrintWriter().println("create W H DPI suspend rules capacity");
++                            getOutPrintWriter().println("create W H DPI suspend rules capacity [committed|produced]");
 +                            getOutPrintWriter().println("pull GEN REQ MS PHASE [AFTER]");
 +                            getOutPrintWriter().println("think GEN PHASE OBS PUSH");
 +                            getOutPrintWriter().println("act GEN PHASE ACTION tap|swipe|text ...");
@@ -1961,9 +2068,14 @@ index 0000000..90c4e3a
 +                final boolean suspend = integer(shell, 0, 1) == 1;
 +                final int controlRate = "control".equals(command) ? integer(shell, 0, 120) : -1;
 +                final var facts = new AgentDisplayFacts(shell.getNextArgRequired(), integer(shell, 1, 32));
++                final String mode = controlRate < 0 ? shell.getNextArg() : null;
++                if (mode != null && (!suspend || (!"committed".equals(mode)
++                        && !"produced".equals(mode)))) {
++                    throw new IllegalArgumentException("INVALID_DRAW_MODE");
++                }
 +                rejectTrailing(shell);
 +                final Session session = create(width, height, density,
-+                        controlRate < 0 && suspend, controlRate, facts);
++                        controlRate < 0 && suspend, controlRate, !"produced".equals(mode), facts);
 +                try {
 +                    final JSONObject result = status(session);
 +                    result.put("ownerToken", session.token);
@@ -2100,7 +2212,7 @@ index 0000000..90c4e3a
 +    }
 +
 +    private Session create(int width, int height, int density, boolean suspend,
-+            int controlRate, AgentDisplayFacts facts) {
++            int controlRate, boolean committedMode, AgentDisplayFacts facts) {
 +        final int user = ActivityManager.getCurrentUser();
 +        final String generation = UUID.randomUUID().toString();
 +        final Session session;
@@ -2113,7 +2225,7 @@ index 0000000..90c4e3a
 +                final var device = mDms.createAgentDisplay(generation, Process.SHELL_UID,
 +                        width, height, density, suspend);
 +                session = new Session(device, device.logicalId, null, generation, token,
-+                        user, suspend, facts);
++                        user, suspend, committedMode, facts);
 +            } else {
 +                if (mControlDrain == null) {
 +                    final HandlerThread thread = new HandlerThread("AgentDisplay-control-sink");
@@ -2135,7 +2247,7 @@ index 0000000..90c4e3a
 +                    final var binding = mDms.createAgentControlDisplay(control.callback, config,
 +                            "virtual:com.android.shell,agent-control-" + generation);
 +                    session = new Session(binding.device(), binding.logicalId(), control,
-+                            generation, token, user, false, facts);
++                            generation, token, user, false, false, facts);
 +                } catch (RuntimeException e) {
 +                    control.sink.close();
 +                    throw e;
@@ -2255,6 +2367,9 @@ index 0000000..90c4e3a
 +        synchronized (mSessions) {
 +            result.put("leaseRemainingMs", Math.max(0, session.expires - SystemClock.uptimeMillis()));
 +        }
++        if (session.suspend) {
++            result.put("drawMode", session.committedMode ? "committed" : "produced");
++        }
 +        if (session.control != null) result.put("sinkFrames", session.control.frames.get());
 +        return result.put("displayState", Display.stateToString(info.state))
 +                .put("outputMode", session.control == null ? "T1_CAPTURE_ONLY" : "VD_CONTROL")
@@ -2363,7 +2478,8 @@ index 0000000..90c4e3a
 +                readers.add(pipe[0]);
 +                try (var out = pipe[1]) {
 +                    window.client().executeCommand("AGENT_DISPLAY_VIEW_STATE",
-+                            session.logicalId + ":frame:" + epoch, out);
++                            session.logicalId + (session.committedMode ? ":frame:" : ":frameProduced:")
++                                    + epoch, out);
 +                }
 +            }
 +            int drawn = 0;

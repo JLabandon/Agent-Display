@@ -112,3 +112,35 @@ bash tests/acceptance-matrix.sh "$DEVICE_SERIAL" build/out/matrix "$TRACE_PROCES
 ```
 
 F05 counts capture requests separately from real HWUI buffers and regular output. The VD controls run on the patched guest. Preserve an independent stock build for later comparisons. Host test results do not establish device correctness or performance.
+
+## On-demand draw synchronization (protocol 6)
+
+For a suspended AgentDisplay, Pull and selective Push share the same wake path.
+The default window reply requires both HWUI buffer production and a commit
+notification merged into the requested BLAST frame before swap. Either callback
+can arrive first. The reply and deadline belong to that request. A missing
+buffer, expired request or replaced producer cannot yield a successful reply.
+The service still uses one shared deadline across windows. This does not
+guarantee that an application has handled an asynchronous action or painted
+the expected pixels. VD and always-drawing displays have no such wake request.
+
+On userdebug, suspended `create W H DPI 1 rules capacity` accepts a final
+optional `committed` (default) or `produced` (legacy comparison) argument.
+The session fixes this mode at creation. The legacy path skips the marker.
+The production client sends no extra argument.
+
+With the fixture installed, run one independent tap or read-only move per
+fresh directory. These tests stop the fixture and release the test display.
+
+```sh
+for mode in committed produced; do
+  for scenario in tap move; do
+    python3 tests/draw_sync.py --serial "$DEVICE_SERIAL" --mode "$mode" \
+      --case "$scenario" --out "$OUT/$mode-$scenario"
+  done
+done
+```
+
+Omit `--mode` to test the default. Use `--display VD` or `--display AD-ALWAYS`
+without a mode for control captures. Compare the first image with the fixture
+events. Count extra W2 buffers between production and the reply separately.
