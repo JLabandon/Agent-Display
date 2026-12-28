@@ -425,7 +425,7 @@ index 959a4f3..2e62908 100644
              mGhostView.invalidate(true);
              return;
 diff --git a/core/java/android/view/ViewRootImpl.java b/core/java/android/view/ViewRootImpl.java
-index fa1c190..9e2854f 100644
+index fa1c190..24cfc04 100644
 --- a/core/java/android/view/ViewRootImpl.java
 +++ b/core/java/android/view/ViewRootImpl.java
 @@ -2467,6 +2467,107 @@ public final class ViewRootImpl implements ViewParent,
@@ -596,7 +596,7 @@ index fa1c190..9e2854f 100644
  
              // By this point all views have been sized and positioned
              // We can compute the transparent area
-@@ -5545,6 +5666,189 @@ public final class ViewRootImpl implements ViewParent,
+@@ -5545,6 +5666,193 @@ public final class ViewRootImpl implements ViewParent,
          });
      }
  
@@ -722,18 +722,22 @@ index fa1c190..9e2854f 100644
 +                }
 +                if (bind) {
 +                    if (reply.isDone()) return null;
-+                    try (Transaction marker = new Transaction()) {
-+                        marker.addTransactionCommittedListener(Runnable::run, () -> {
-+                            if (trace) traceFrame("transactionCommitted", frame);
-+                            mHandler.post(() -> signal(true, false, frame));
-+                        });
++                    try {
 +                        // HWUI waits for this callback before swapping. Never post the merge.
 +                        boolean late;
 +                        synchronized (queue) {
 +                            late = reply.isDone() || frame <= 0 || queue.mNativeObject == 0
 +                                    || producer != mAgentProducerSerial
 +                                    || queue.getLastAcquiredFrameNum() >= frame;
-+                            if (!late) queue.mergeWithNextTransaction(marker, frame);
++                            if (!late) {
++                                try (Transaction marker = new Transaction()) {
++                                    marker.addTransactionCommittedListener(Runnable::run, () -> {
++                                        if (trace) traceFrame("transactionCommitted", frame);
++                                        mHandler.post(() -> signal(true, false, frame));
++                                    });
++                                    queue.mergeWithNextTransaction(marker, frame);
++                                }
++                            }
 +                        }
 +                        if (late) {
 +                            if (trace) traceFrame("markerRejected", frame);
@@ -786,7 +790,7 @@ index fa1c190..9e2854f 100644
      private boolean performDraw(@Nullable SurfaceSyncGroup surfaceSyncGroup) {
          mLastPerformDrawSkippedReason = null;
          if (mAttachInfo.mDisplayState == Display.STATE_OFF && !mReportNextDraw) {
-@@ -5559,6 +5863,19 @@ public final class ViewRootImpl implements ViewParent,
+@@ -5559,6 +5867,19 @@ public final class ViewRootImpl implements ViewParent,
              return false;
          }
  
@@ -806,7 +810,7 @@ index fa1c190..9e2854f 100644
          if (mLastDrawScreenOff) {
              logAndTrace("Resumed drawing after screen turned on");
              mLastDrawScreenOff = false;
-@@ -5571,6 +5888,11 @@ public final class ViewRootImpl implements ViewParent,
+@@ -5571,6 +5892,11 @@ public final class ViewRootImpl implements ViewParent,
          Trace.traceBegin(Trace.TRACE_TAG_VIEW, "draw-" + mTag);
  
          addFrameCommitCallbackIfNeeded();
@@ -818,7 +822,7 @@ index fa1c190..9e2854f 100644
  
          boolean usingAsyncReport;
  
-@@ -10105,6 +10427,10 @@ public final class ViewRootImpl implements ViewParent,
+@@ -10105,6 +10431,10 @@ public final class ViewRootImpl implements ViewParent,
      public void dump(String prefix, PrintWriter writer) {
          String innerPrefix = prefix + "  ";
          writer.println(prefix + "ViewRoot:");
@@ -829,7 +833,7 @@ index fa1c190..9e2854f 100644
          writer.println(innerPrefix + "mAdded=" + mAdded);
          writer.println(innerPrefix + "mRemoved=" + mRemoved);
          writer.println(innerPrefix + "mStopped=" + mStopped);
-@@ -10329,6 +10655,11 @@ public final class ViewRootImpl implements ViewParent,
+@@ -10329,6 +10659,11 @@ public final class ViewRootImpl implements ViewParent,
              mInsetsController.onControlsChanged(null);
  
              mAdded = false;
@@ -841,7 +845,7 @@ index fa1c190..9e2854f 100644
              AnimationHandler.removeRequestor(this);
          }
          handleSyncRequestWhenNoAsyncDraw(mActiveSurfaceSyncGroup, mHasPendingTransactions,
-@@ -12010,6 +12341,14 @@ public final class ViewRootImpl implements ViewParent,
+@@ -12010,6 +12345,14 @@ public final class ViewRootImpl implements ViewParent,
          @Override
          public void executeCommand(String command, String parameters, ParcelFileDescriptor out) {
              final ViewRootImpl viewAncestor = mViewAncestor.get();

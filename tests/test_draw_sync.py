@@ -36,6 +36,21 @@ class DrawSyncTests(unittest.TestCase):
                         callback.index("return produced ->"))
         self.assertNotIn("marker.apply(", callback)
 
+    def test_rejected_frame_never_registers_a_listener(self):
+        source = (PATCHES / "frameworks-base.patch").read_text()
+        callback = source.split("private void registerAgentDrawCallback()", 1)[1].split(
+            "return produced ->", 1)[0]
+        locked = callback.split("synchronized (queue) {", 1)[1].split(
+            "\n+                        }", 1)[0]
+        checks, accepted = locked.split("if (!late) {", 1)
+        for guard in ("reply.isDone()", "frame <= 0", "queue.mNativeObject == 0",
+                      "producer != mAgentProducerSerial", "queue.getLastAcquiredFrameNum() >= frame"):
+            self.assertIn(guard, checks)
+        listener = "marker.addTransactionCommittedListener("
+        self.assertEqual(callback.count(listener), 1)
+        self.assertLess(accepted.index("new Transaction()"), accepted.index(listener))
+        self.assertLess(accepted.index(listener), accepted.index("queue.mergeWithNextTransaction("))
+
     def test_snapshot_filter_precedes_iteration(self):
         source = (PATCHES / "frameworks-native.patch").read_text()
         block = source.split("args.layers = std::move(layersResult.value());", 1)[1]
