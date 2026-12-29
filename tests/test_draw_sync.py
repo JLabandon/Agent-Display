@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from draw_sync import Client, DrawClient, policy
+from draw_sync import Client, policy
 
 PATCHES = Path(__file__).resolve().parents[1] / "patches"
 
@@ -11,11 +11,11 @@ PATCHES = Path(__file__).resolve().parents[1] / "patches"
 class DrawSyncTests(unittest.TestCase):
     def test_mode_is_optional_and_scoped(self):
         for mode in (None, "produced", "committed"):
-            c = DrawClient("adb", "serial", policy.Policy(), mode)
+            c = Client("adb", "serial", policy.Policy())
             for suspend, hz in ((True, None), (False, None), (False, 0), (False, 1)):
-                response = dict(protocol=6, rules=c.policy.wire, capacity=c.policy.capacity)
-                with patch.object(Client, "run", side_effect=[b"protocol=6", json.dumps(response)]) as run:
-                    c.create(suspend=suspend, control_hz=hz)
+                response = dict(protocol=7, encoding="png", observationTimeoutMs=5000, rules=c.policy.wire, capacity=c.policy.capacity)
+                with patch.object(Client, "run", side_effect=[b"protocol=7", json.dumps(response)]) as run:
+                    c.create(suspend=suspend, control_hz=hz, mode=mode if suspend else None)
                     argv = run.call_args.args
                     self.assertEqual(argv[4], "create" if hz is None else "control")
                     self.assertEqual(argv[-1], mode if suspend and mode else str(c.policy.capacity))

@@ -1,4 +1,4 @@
-"""One independent protocol 6 observation. Never retry the first image."""
+"""One independent protocol 7 observation. Never retry the first image."""
 import argparse
 import asyncio
 from contextlib import aclosing
@@ -9,35 +9,24 @@ import time
 
 from acceptance import (Client, Trial, COMPONENT, FIXTURE, decode, policy, save_frame,
                         state_code, target_center)
-
-
-class DrawClient(Client):
-    def __init__(self, adb, serial, config, mode):
-        super().__init__(adb, serial, config)
-        self.mode = mode
-
-    def run(self, *args, **kwargs):
-        if args[:5] == ("shell", "cmd", "display", "agentdisplay", "create") and args[8] == "1":
-            if self.mode:
-                args = (*args, self.mode)
-        return super().run(*args, **kwargs)
+import observation
 
 
 async def observe(args, record):
     move = args.case == "move"
-    client = DrawClient(args.adb, args.serial, policy.Policy("selective" if move else "pull-only"),
-                        args.mode)
-    trial = Trial(client, args.out, None)
+    client = Client(args.adb, args.serial, policy.Policy("selective" if move else "pull-only"))
+    trial = Trial(client, args.out, args)
     client.run("shell", "am", "force-stop", FIXTURE)
-    with trial.display(suspend=args.display == "AD",
+    with trial.display(mode=args.mode, suspend=args.display == "AD",
                        control_hz=0 if args.display == "VD" else None) as h:
-        record.update(display=h["displayId"], generation=h["generation"], mode=h.get("drawMode"))
+        record.update(encoding=h["encoding"], observationTimeoutMs=h["observationTimeoutMs"],
+                      display=h["displayId"], generation=h["generation"], mode=h.get("drawMode"))
         if args.display == "AD" and h.get("drawMode") != (args.mode or "committed"):
             raise RuntimeError("Draw mode mismatch")
         trial.launch_fixture(h, COMPONENT, "--es", "scene", args.scene)
         await asyncio.sleep(10)
         initial = trial.pull(h)
-        pixels = decode(initial[1])
+        pixels = decode(initial)
         if state_code(pixels) != 0 or target_center(pixels) != (360, 640):
             raise RuntimeError("Unexpected initial image")
         if args.pause:
@@ -51,7 +40,7 @@ async def observe(args, record):
                     if (await anext(stream))[0]["type"] != "THINK_READY":
                         raise RuntimeError("THINK failed")
                     await asyncio.to_thread(trial.stimulate, h, "move")
-                    frame = await asyncio.wait_for(anext(stream), 25)
+                    frame = await asyncio.wait_for(anext(stream), max(25, h["observationTimeoutMs"]/1000 + 10))
                     client.stop(h)
             else:
                 seq = trial.begin(h, initial, push=False)
@@ -61,8 +50,10 @@ async def observe(args, record):
                     raise RuntimeError("Dispatch failed")
                 record["returnedNs"] = time.monotonic_ns()
                 frame = client.pull(h, after=action["actionId"], phase_seq=action["phaseSeq"])
-            record["first"] = save_frame(frame, args.out)
-            image = decode(frame[1])
+            try:
+                image = decode(frame)
+            finally:
+                record["first"] = save_frame(frame, args.out)
             record.update(state=state_code(image), center=target_center(image))
             record["pixelOK"] = record["state"] == 1 and record["center"] == (
                 (360, 820) if move else (360, 640))
@@ -76,7 +67,7 @@ async def observe(args, record):
         return record["pixelOK"] and record.get("ackOK", True)
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--adb", default=os.getenv("ADB", "adb"))
     parser.add_argument("--serial", required=True)
@@ -86,9 +77,15 @@ if __name__ == "__main__":
     parser.add_argument("--scene", choices=("W1", "W2"), default="W1")
     parser.add_argument("--display", choices=("AD", "VD", "AD-ALWAYS"), default="AD")
     parser.add_argument("--pause", action="store_true")
-    opts = parser.parse_args()
+    observation.options(parser)
+    opts = parser.parse_args(argv)
     if opts.mode and opts.display != "AD":
         parser.error("Only suspended AD supports a draw mode")
+    return opts
+
+
+if __name__ == "__main__":
+    opts = parse_args()
     opts.out.mkdir(parents=True, exist_ok=False)
     data = {}
     try:

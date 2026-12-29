@@ -1,6 +1,6 @@
 diff --git a/core/java/android/view/AgentDisplayViewPolicy.java b/core/java/android/view/AgentDisplayViewPolicy.java
 new file mode 100644
-index 0000000..7a08eee
+index 00000000..7a08eeee
 --- /dev/null
 +++ b/core/java/android/view/AgentDisplayViewPolicy.java
 @@ -0,0 +1,49 @@
@@ -55,10 +55,10 @@ index 0000000..7a08eee
 +}
 diff --git a/core/java/android/view/AgentDisplayViewState.java b/core/java/android/view/AgentDisplayViewState.java
 new file mode 100644
-index 0000000..af2aaab
+index 00000000..be60a2a7
 --- /dev/null
 +++ b/core/java/android/view/AgentDisplayViewState.java
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,171 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -100,14 +100,24 @@ index 0000000..af2aaab
 +        volatile Runnable onComplete;
 +        boolean committedMode;
 +        long frameEpoch;
++        long deadlineUptimeMs;
++
++        boolean expired() {
++            return android.os.SystemClock.uptimeMillis() >= deadlineUptimeMs;
++        }
 +
 +        Reply(ParcelFileDescriptor descriptor) {
 +            mDescriptor = descriptor;
 +        }
 +
 +        void send(String value) {
++            if ("DRAWN".equals(value) && expired()) value = "TIMEOUT";
 +            if (!finish()) {
 +                return;
++            }
++            if ("TIMEOUT".equals(value) && android.os.Trace.isTagEnabled(android.os.Trace.TRACE_TAG_VIEW)) {
++                android.os.Trace.instant(android.os.Trace.TRACE_TAG_VIEW,
++                        "AgentDisplay#frameTimeout e=" + frameEpoch + " end=" + deadlineUptimeMs);
 +            }
 +            if (onComplete != null) {
 +                onComplete.run();
@@ -221,7 +231,7 @@ index 0000000..af2aaab
 +    }
 +}
 diff --git a/core/java/android/view/Display.java b/core/java/android/view/Display.java
-index 8ee6ea2..50d28f0 100644
+index 8ee6ea22..50d28f0d 100644
 --- a/core/java/android/view/Display.java
 +++ b/core/java/android/view/Display.java
 @@ -413,6 +413,12 @@ public final class Display {
@@ -256,7 +266,7 @@ index 8ee6ea2..50d28f0 100644
       * Returns a combination of flags that describe the capabilities of the display.
       *
 diff --git a/core/java/android/view/IWindowSession.aidl b/core/java/android/view/IWindowSession.aidl
-index c26611c..3a79f55 100644
+index c26611c3..3a79f553 100644
 --- a/core/java/android/view/IWindowSession.aidl
 +++ b/core/java/android/view/IWindowSession.aidl
 @@ -374,4 +374,7 @@ interface IWindowSession {
@@ -268,7 +278,7 @@ index c26611c..3a79f55 100644
 +            String structure, long sourceNs);
  }
 diff --git a/core/java/android/view/SurfaceControl.java b/core/java/android/view/SurfaceControl.java
-index a95dc9c..be60431 100644
+index a95dc9c9..be604311 100644
 --- a/core/java/android/view/SurfaceControl.java
 +++ b/core/java/android/view/SurfaceControl.java
 @@ -986,6 +986,9 @@ public final class SurfaceControl implements Parcelable {
@@ -282,7 +292,7 @@ index a95dc9c..be60431 100644
      /**
       * Display power mode off: used while blanking the screen.
 diff --git a/core/java/android/view/View.java b/core/java/android/view/View.java
-index 959a4f3..2e62908 100644
+index 959a4f39..2e62908f 100644
 --- a/core/java/android/view/View.java
 +++ b/core/java/android/view/View.java
 @@ -18668,6 +18668,16 @@ public class View implements Drawable.Callback, KeyEvent.Callback,
@@ -425,7 +435,7 @@ index 959a4f3..2e62908 100644
              mGhostView.invalidate(true);
              return;
 diff --git a/core/java/android/view/ViewRootImpl.java b/core/java/android/view/ViewRootImpl.java
-index fa1c190..24cfc04 100644
+index fa1c190e..58bdd016 100644
 --- a/core/java/android/view/ViewRootImpl.java
 +++ b/core/java/android/view/ViewRootImpl.java
 @@ -2467,6 +2467,107 @@ public final class ViewRootImpl implements ViewParent,
@@ -596,7 +606,7 @@ index fa1c190..24cfc04 100644
  
              // By this point all views have been sized and positioned
              // We can compute the transparent area
-@@ -5545,6 +5666,193 @@ public final class ViewRootImpl implements ViewParent,
+@@ -5545,6 +5666,227 @@ public final class ViewRootImpl implements ViewParent,
          });
      }
  
@@ -605,14 +615,33 @@ index fa1c190..24cfc04 100644
 +        final AgentDisplayViewState.Reply reply = new AgentDisplayViewState.Reply(descriptor);
 +        if (!mHandler.post(() -> {
 +            final int displayId = mDisplay.getDisplayId();
-+            final String[] command = parameters == null ? new String[0] : parameters.split(":");
-+            if (command.length != 3 || !Integer.toString(displayId).equals(command[0])) {
++            final String[] command = parameters == null ? new String[0] : parameters.split(":", -1);
++            final boolean frameCommand = command.length >= 2
++                    && ("frame".equals(command[1]) || "frameProduced".equals(command[1]));
++            if (command.length != (frameCommand ? 4 : 3)
++                    || !Integer.toString(displayId).equals(command[0])
++                    || (!frameCommand && !"watch".equals(command[1]) && !"unwatch".equals(command[1]))) {
 +                reply.send("DENIED");
 +                return;
 +            }
 +            final long epoch;
 +            try {
 +                epoch = Long.parseLong(command[2]);
++                if (epoch <= 0 || !Long.toString(epoch).equals(command[2])) {
++                    throw new NumberFormatException();
++                }
++                if (frameCommand) {
++                    reply.frameEpoch = epoch;
++                    reply.deadlineUptimeMs = Long.parseLong(command[3]);
++                    if (reply.deadlineUptimeMs <= 0
++                            || !Long.toString(reply.deadlineUptimeMs).equals(command[3])) {
++                        throw new NumberFormatException();
++                    }
++                    if (reply.expired()) {
++                        reply.send("TIMEOUT");
++                        return;
++                    }
++                }
 +            } catch (NumberFormatException ignored) {
 +                reply.send("DENIED");
 +                return;
@@ -654,7 +683,6 @@ index fa1c190..24cfc04 100644
 +                reply.send("ENROLLMENT_PENDING");
 +                return;
 +            }
-+            reply.frameEpoch = epoch;
 +            reply.committedMode = "frame".equals(command[1]);
 +            if (!reply.committedMode && !"frameProduced".equals(command[1])) {
 +                reply.send("DENIED");
@@ -672,16 +700,22 @@ index fa1c190..24cfc04 100644
 +                return;
 +            }
 +            mAgentFrameRequests++;
-+            if (reply.committedMode) mAgentActiveFrame = reply;
++            mAgentActiveFrame = reply;
 +            mAgentPendingFrame = reply;
 +            final Runnable timeout = () -> reply.send("TIMEOUT");
-+            reply.onComplete = () -> mHandler.post(() -> {
++            final Runnable cleanup = () -> {
 +                mHandler.removeCallbacks(timeout);
 +                if (mAgentPendingFrame == reply) mAgentPendingFrame = null;
 +                if (mAgentActiveFrame == reply) mAgentActiveFrame = null;
 +                mAgentFrameRequests--;
-+            });
-+            mHandler.postDelayed(timeout, 1100);
++            };
++            reply.onComplete = () -> {
++                if (mHandler.getLooper().isCurrentThread() || !mHandler.post(cleanup)) cleanup.run();
++            };
++            if (reply.expired() || !mHandler.postAtTime(timeout, reply.deadlineUptimeMs)) {
++                reply.send("TIMEOUT");
++                return;
++            }
 +            mFullRedrawNeeded = true;
 +            mAttachInfo.mThreadedRenderer.forceDrawNextFrame();
 +            mView.invalidate();
@@ -720,20 +754,26 @@ index fa1c190..24cfc04 100644
 +                    if (requested) reply.send("NO_SURFACE");
 +                    return null;
 +                }
++                if (requested && reply.expired()) {
++                    reply.send("TIMEOUT");
++                    return null;
++                }
 +                if (bind) {
 +                    if (reply.isDone()) return null;
 +                    try {
 +                        // HWUI waits for this callback before swapping. Never post the merge.
 +                        boolean late;
 +                        synchronized (queue) {
-+                            late = reply.isDone() || frame <= 0 || queue.mNativeObject == 0
++                            late = reply.isDone() || reply.expired() || frame <= 0 || queue.mNativeObject == 0
 +                                    || producer != mAgentProducerSerial
 +                                    || queue.getLastAcquiredFrameNum() >= frame;
 +                            if (!late) {
 +                                try (Transaction marker = new Transaction()) {
 +                                    marker.addTransactionCommittedListener(Runnable::run, () -> {
 +                                        if (trace) traceFrame("transactionCommitted", frame);
-+                                        mHandler.post(() -> signal(true, false, frame));
++                                        if (!mHandler.post(() -> signal(true, false, frame))) {
++                                            reply.send("WINDOW_GONE");
++                                        }
 +                                    });
 +                                    queue.mergeWithNextTransaction(marker, frame);
 +                                }
@@ -741,7 +781,7 @@ index fa1c190..24cfc04 100644
 +                        }
 +                        if (late) {
 +                            if (trace) traceFrame("markerRejected", frame);
-+                            reply.send("NO_SURFACE");
++                            reply.send(reply.expired() ? "TIMEOUT" : "NO_SURFACE");
 +                            return null;
 +                        }
 +                        if (trace) traceFrame("markerBound", frame);
@@ -753,10 +793,13 @@ index fa1c190..24cfc04 100644
 +                return produced -> {
 +                    if (trace && produced) {
 +                        Trace.instant(Trace.TRACE_TAG_VIEW, "AgentDisplay#bufferProduced d=" + display
-+                                + " l=" + layer + " p=" + producer + " f=" + frame);
++                                + " l=" + layer + " p=" + producer + " f=" + frame
++                                + " end=" + (requested ? reply.deadlineUptimeMs : 0));
 +                    }
 +                    if (bind) {
-+                        mHandler.post(() -> signal(false, produced, frame));
++                        if (!mHandler.post(() -> signal(false, produced, frame))) {
++                            reply.send("WINDOW_GONE");
++                        }
 +                    } else if (requested) reply.send(producer != mAgentProducerSerial
 +                            ? "PRODUCER_CHANGED" : produced ? "DRAWN" : "NO_BUFFER");
 +                };
@@ -764,7 +807,8 @@ index fa1c190..24cfc04 100644
 +
 +            private void traceFrame(String event, long frame) {
 +                Trace.instant(Trace.TRACE_TAG_VIEW, "AgentDisplay#" + event + " d=" + display
-+                        + " l=" + layer + " p=" + producer + " f=" + frame);
++                        + " l=" + layer + " p=" + producer + " f=" + frame
++                        + " end=" + (requested ? reply.deadlineUptimeMs : 0));
 +            }
 +
 +            private void signal(boolean commit, boolean produced, long frame) {
@@ -776,7 +820,7 @@ index fa1c190..24cfc04 100644
 +                        && mAgentStructureEpoch == reply.frameEpoch;
 +                final String result = reply.signal(commit, produced, current);
 +                if (result != null) {
-+                    if (trace && "DRAWN".equals(result)) traceFrame("drawn", frame);
++                    if (trace && !reply.expired() && "DRAWN".equals(result)) traceFrame("drawn", frame);
 +                    reply.send(result);
 +                }
 +                // A no-buffer marker may commit during cleanup. Fail the reply first.
@@ -790,7 +834,7 @@ index fa1c190..24cfc04 100644
      private boolean performDraw(@Nullable SurfaceSyncGroup surfaceSyncGroup) {
          mLastPerformDrawSkippedReason = null;
          if (mAttachInfo.mDisplayState == Display.STATE_OFF && !mReportNextDraw) {
-@@ -5559,6 +5867,19 @@ public final class ViewRootImpl implements ViewParent,
+@@ -5559,6 +5901,19 @@ public final class ViewRootImpl implements ViewParent,
              return false;
          }
  
@@ -810,7 +854,7 @@ index fa1c190..24cfc04 100644
          if (mLastDrawScreenOff) {
              logAndTrace("Resumed drawing after screen turned on");
              mLastDrawScreenOff = false;
-@@ -5571,6 +5892,11 @@ public final class ViewRootImpl implements ViewParent,
+@@ -5571,6 +5926,11 @@ public final class ViewRootImpl implements ViewParent,
          Trace.traceBegin(Trace.TRACE_TAG_VIEW, "draw-" + mTag);
  
          addFrameCommitCallbackIfNeeded();
@@ -822,7 +866,7 @@ index fa1c190..24cfc04 100644
  
          boolean usingAsyncReport;
  
-@@ -10105,6 +10431,10 @@ public final class ViewRootImpl implements ViewParent,
+@@ -10105,6 +10465,10 @@ public final class ViewRootImpl implements ViewParent,
      public void dump(String prefix, PrintWriter writer) {
          String innerPrefix = prefix + "  ";
          writer.println(prefix + "ViewRoot:");
@@ -833,7 +877,7 @@ index fa1c190..24cfc04 100644
          writer.println(innerPrefix + "mAdded=" + mAdded);
          writer.println(innerPrefix + "mRemoved=" + mRemoved);
          writer.println(innerPrefix + "mStopped=" + mStopped);
-@@ -10329,6 +10659,11 @@ public final class ViewRootImpl implements ViewParent,
+@@ -10329,6 +10693,11 @@ public final class ViewRootImpl implements ViewParent,
              mInsetsController.onControlsChanged(null);
  
              mAdded = false;
@@ -845,7 +889,7 @@ index fa1c190..24cfc04 100644
              AnimationHandler.removeRequestor(this);
          }
          handleSyncRequestWhenNoAsyncDraw(mActiveSurfaceSyncGroup, mHasPendingTransactions,
-@@ -12010,6 +12345,14 @@ public final class ViewRootImpl implements ViewParent,
+@@ -12010,6 +12379,14 @@ public final class ViewRootImpl implements ViewParent,
          @Override
          public void executeCommand(String command, String parameters, ParcelFileDescriptor out) {
              final ViewRootImpl viewAncestor = mViewAncestor.get();
@@ -861,7 +905,7 @@ index fa1c190..24cfc04 100644
                  final View view = viewAncestor.mView;
                  if (view != null) {
 diff --git a/core/java/android/view/WindowlessWindowManager.java b/core/java/android/view/WindowlessWindowManager.java
-index 410a023..361d935 100644
+index 410a0239..361d9355 100644
 --- a/core/java/android/view/WindowlessWindowManager.java
 +++ b/core/java/android/view/WindowlessWindowManager.java
 @@ -717,6 +717,12 @@ public class WindowlessWindowManager implements IWindowSession {
@@ -878,7 +922,7 @@ index 410a023..361d935 100644
          IBinder oldInterface = mParentInterface == null ? null : mParentInterface.asBinder();
          IBinder newInterface = parentInterface == null ? null : parentInterface.asBinder();
 diff --git a/core/java/android/window/ScreenCaptureInternal.java b/core/java/android/window/ScreenCaptureInternal.java
-index f8b74bb..ab6eaa5 100644
+index f8b74bba..ab6eaa5f 100644
 --- a/core/java/android/window/ScreenCaptureInternal.java
 +++ b/core/java/android/window/ScreenCaptureInternal.java
 @@ -57,7 +57,7 @@ public class ScreenCaptureInternal {
@@ -914,27 +958,41 @@ index f8b74bb..ab6eaa5 100644
          }
  
 diff --git a/core/jni/android_window_ScreenCapture.cpp b/core/jni/android_window_ScreenCapture.cpp
-index 5458b18..65861a8 100644
+index 5458b18c..a263c555 100644
 --- a/core/jni/android_window_ScreenCapture.cpp
 +++ b/core/jni/android_window_ScreenCapture.cpp
-@@ -113,7 +113,8 @@ static void checkAndClearException(JNIEnv* env, const char* methodName) {
+@@ -15,6 +15,9 @@
+  */
+ 
+ #define LOG_TAG "ScreenCapture"
++#define ATRACE_TAG ATRACE_TAG_GRAPHICS
++#include <utils/Trace.h>
++#include <utils/Timers.h>
+ // #define LOG_NDEBUG 0
+ 
+ #include <android/gui/BnScreenCaptureListener.h>
+@@ -113,7 +116,9 @@ static void checkAndClearException(JNIEnv* env, const char* methodName) {
  
  class ScreenCaptureListenerWrapper : public gui::BnScreenCaptureListener {
  public:
 -    explicit ScreenCaptureListenerWrapper(JNIEnv* env, jobject jobject) {
 +    ScreenCaptureListenerWrapper(JNIEnv* env, jobject jobject, int fenceTimeoutMs)
-+          : mFenceTimeoutMs(fenceTimeoutMs) {
++          : mFenceEndMs(fenceTimeoutMs > 0
++                    ? ns2ms(systemTime(SYSTEM_TIME_MONOTONIC)) + fenceTimeoutMs : 0) {
          env->GetJavaVM(&mVm);
          mConsumerObject = env->NewGlobalRef(jobject);
      }
-@@ -146,7 +147,17 @@ public:
+@@ -146,7 +151,20 @@ public:
              checkAndClearException(env, "accept");
              return binder::Status::ok();
          }
 -        captureResults.fenceResult.value()->waitForever(LOG_TAG);
 +        const auto& fence = captureResults.fenceResult.value();
-+        if (mFenceTimeoutMs > 0) {
-+            status_t status = fence->wait(mFenceTimeoutMs);
++        if (mFenceEndMs > 0) {
++            const int64_t left = mFenceEndMs - ns2ms(systemTime(SYSTEM_TIME_MONOTONIC));
++            ATRACE_BEGIN("AgentDisplay#fence");
++            const status_t status = left <= 0 ? TIMED_OUT : fence->wait(static_cast<int>(left));
++            ATRACE_END();
 +            if (status != OK) {
 +                env->CallVoidMethod(mConsumerObject, gConsumerClassInfo.accept, nullptr, status);
 +                checkAndClearException(env, "accept");
@@ -946,15 +1004,15 @@ index 5458b18..65861a8 100644
          auto jhardwareBuffer = ScopedLocalRef<jobject>(
                  env, android_hardware_HardwareBuffer_createFromAHardwareBuffer(
                          env, captureResults.buffer->toAHardwareBuffer()));
-@@ -185,6 +196,7 @@ public:
+@@ -185,6 +203,7 @@ public:
  
  private:
      jobject mConsumerObject;
-+    const int mFenceTimeoutMs;
++    const int64_t mFenceEndMs;
      JavaVM* mVm;
  
      JNIEnv* getenv() {
-@@ -299,9 +311,10 @@ static jint nativeCaptureLayers(JNIEnv* env, jclass clazz, jobject layerCaptureA
+@@ -299,9 +318,10 @@ static jint nativeCaptureLayers(JNIEnv* env, jclass clazz, jobject layerCaptureA
      return ScreenshotClient::captureLayers(layerCaptureArgs, captureListener, sync);
  }
  
@@ -967,7 +1025,7 @@ index 5458b18..65861a8 100644
      listener->incStrong((void*)nativeCreateScreenCaptureListener);
      return reinterpret_cast<jlong>(listener.get());
  }
-@@ -358,7 +371,7 @@ static const JNINativeMethod sScreenCaptureMethods[] = {
+@@ -358,7 +378,7 @@ static const JNINativeMethod sScreenCaptureMethods[] = {
              (void*)nativeCaptureDisplay },
      {"nativeCaptureLayers",  "(Landroid/window/ScreenCaptureInternal$LayerCaptureArgs;JZ)I",
              (void*)nativeCaptureLayers },
@@ -978,7 +1036,7 @@ index 5458b18..65861a8 100644
      {"nativeReadListenerFromParcel", "(Landroid/os/Parcel;)J",
 diff --git a/services/core/java/com/android/server/display/AgentDisplayAdapter.java b/services/core/java/com/android/server/display/AgentDisplayAdapter.java
 new file mode 100644
-index 0000000..5b35690
+index 00000000..5b35690c
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayAdapter.java
 @@ -0,0 +1,167 @@
@@ -1151,7 +1209,7 @@ index 0000000..5b35690
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayDemand.java b/services/core/java/com/android/server/display/AgentDisplayDemand.java
 new file mode 100644
-index 0000000..b503d0d
+index 00000000..b503d0d1
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayDemand.java
 @@ -0,0 +1,65 @@
@@ -1222,7 +1280,7 @@ index 0000000..b503d0d
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayEvents.java b/services/core/java/com/android/server/display/AgentDisplayEvents.java
 new file mode 100644
-index 0000000..cd5214a
+index 00000000..cd5214a2
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayEvents.java
 @@ -0,0 +1,30 @@
@@ -1258,7 +1316,7 @@ index 0000000..cd5214a
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayFacts.java b/services/core/java/com/android/server/display/AgentDisplayFacts.java
 new file mode 100644
-index 0000000..3917639
+index 00000000..39176398
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayFacts.java
 @@ -0,0 +1,122 @@
@@ -1384,9 +1442,84 @@ index 0000000..3917639
 +        history.addLast(new Item(++watermark, timeNs, epoch, view, phase, kind, text));
 +    }
 +}
+diff --git a/services/core/java/com/android/server/display/AgentDisplayOptions.java b/services/core/java/com/android/server/display/AgentDisplayOptions.java
+new file mode 100644
+index 00000000..8c7bc3bc
+--- /dev/null
++++ b/services/core/java/com/android/server/display/AgentDisplayOptions.java
+@@ -0,0 +1,69 @@
++/*
++ * Copyright (C) 2026 The Android Open Source Project
++ * Licensed under the Apache License, Version 2.0
++ */
++package com.android.server.display;
++
++import java.io.IOException;
++import java.util.function.Supplier;
++
++/** Session creation grammar and pure observation arithmetic, also exercised on the host. */
++record AgentDisplayOptions(int timeout, String encoding, String mode) {
++    static AgentDisplayOptions parse(Supplier<String> args, boolean suspended) {
++        String key = args.get();
++        String mode = null;
++        if (key != null && !key.startsWith("--")) {
++            if (!suspended || !("produced".equals(key) || "committed".equals(key))) {
++                throw new IllegalArgumentException("INVALID_DRAW_MODE");
++            }
++            mode = key;
++            key = args.get();
++        }
++        int timeout = 0;
++        String encoding = null;
++        while (key != null) {
++            String value = args.get();
++            if (value == null) throw new IllegalArgumentException("MISSING_VALUE");
++            if ("--observation-timeout-ms".equals(key) && timeout == 0) {
++                if (!value.matches("[0-9]+") || (timeout = Integer.parseInt(value)) <= 0) {
++                    throw new IllegalArgumentException("INVALID_TIMEOUT");
++                }
++            } else if ("--encoding".equals(key) && encoding == null) {
++                encoding = switch (value) {
++                    case "png", "webp_lossless", "rgba8888" -> value;
++                    default -> throw new IllegalArgumentException("INVALID_ENCODING");
++                };
++            } else {
++                throw new IllegalArgumentException("INVALID_OPTION");
++            }
++            key = args.get();
++        }
++        return new AgentDisplayOptions(timeout == 0 ? 5000 : timeout,
++                encoding == null ? "png" : encoding, mode);
++    }
++
++    static long end(long start, int timeout, long limit) {
++        return Math.min(start + (long) timeout, limit);
++    }
++
++    static int remaining(long deadline, long now) throws IOException {
++        long left = deadline - now;
++        if (left <= 0) throw new IOException("DEADLINE_EXCEEDED");
++        return (int) Math.min(Integer.MAX_VALUE, left);
++    }
++
++    static int imageBytes(int w, int h) throws IOException {
++        long pixels = (long) w * h;
++        if (w <= 0 || h <= 0 || pixels > 4194304L) throw new IOException("CAPTURE_SIZE_MISMATCH");
++        return (int) pixels * 4;
++    }
++
++    static void pack(int[] row, byte[] out, int offset) {
++        for (int argb : row) {
++            out[offset++] = (byte) (argb >>> 16);
++            out[offset++] = (byte) (argb >>> 8);
++            out[offset++] = (byte) argb;
++            out[offset++] = (byte) (argb >>> 24);
++        }
++    }
++}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayPhase.java b/services/core/java/com/android/server/display/AgentDisplayPhase.java
 new file mode 100644
-index 0000000..41f6172
+index 00000000..41f61729
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayPhase.java
 @@ -0,0 +1,129 @@
@@ -1521,10 +1654,10 @@ index 0000000..41f6172
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayService.java b/services/core/java/com/android/server/display/AgentDisplayService.java
 new file mode 100644
-index 0000000..0c4f33b
+index 00000000..98c276e6
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayService.java
-@@ -0,0 +1,1541 @@
+@@ -0,0 +1,1672 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -1620,12 +1753,11 @@ index 0000000..0c4f33b
 +    private static final int MAX_DISPLAYS = 4;
 +    private static final int MAX_WINDOWS = 16;
 +    private static final int LEASE_MS = 300_000;
-+    private static final int PROTOCOL = 6;
-+    private static final int DEFAULT_DEADLINE_MS = 2000;
++    private static final int PROTOCOL = 7;
 +    private static final int WRITE_TIMEOUT_MS = 5000;
 +    private static final int STREAM_POLL_MS = 250;
 +    private static final String TAG = "AgentDisplay";
-+    private static final int MAX_PNG_BYTES = 16 * 1024 * 1024;
++    private static final int MAX_IMAGE_BYTES = 16 * 1024 * 1024;
 +
 +    private final DisplayManagerService mDms;
 +    private final Map<String, Session> mSessions = new HashMap<>();
@@ -1690,9 +1822,15 @@ index 0000000..0c4f33b
 +        long nextCaptureSequence;
 +        String lastError = "";
 +
++        final int observationTimeoutMs;
++        final String encoding;
++
 +        Session(DisplayDevice device, int logicalId, Control control, String generation,
-+                String token, int user, boolean suspend, boolean committedMode, AgentDisplayFacts facts) {
++                String token, int user, boolean suspend, boolean committedMode, AgentDisplayFacts facts,
++                AgentDisplayOptions options) {
 +            this.facts = facts;
++            observationTimeoutMs = options.timeout();
++            encoding = options.encoding();
 +            this.device = device;
 +            this.logicalId = logicalId;
 +            this.control = control;
@@ -1988,8 +2126,14 @@ index 0000000..0c4f33b
 +            receiver.send(1, null);
 +            return;
 +        }
++        final long started = SystemClock.uptimeMillis();
 +        final long receivedNs = SystemClock.elapsedRealtimeNanos();
 +        final String[] command = Arrays.copyOfRange(args, 1, args.length);
++        if (command.length >= 3 && "pull".equals(command[0])
++                && Trace.isTagEnabled(Trace.TRACE_TAG_WINDOW_MANAGER)) {
++            Trace.instant(Trace.TRACE_TAG_WINDOW_MANAGER,
++                    "AgentDisplay#pullEntry id=" + command[2].hashCode());
++        }
 +        final ThreadPoolExecutor worker = command.length != 0 && "subscribe".equals(command[0])
 +                ? mStreams : mCommands;
 +        final ParcelFileDescriptor[] descriptors = new ParcelFileDescriptor[3];
@@ -2002,14 +2146,16 @@ index 0000000..0c4f33b
 +                    new ShellCommand() {
 +                        @Override
 +                        public int onCommand(String operation) {
-+                            return runCommand(this, operation, receivedNs, descriptors[0].getFileDescriptor());
++                            return runCommand(this, operation, receivedNs, started, descriptors[0].getFileDescriptor());
 +                        }
 +
 +                        @Override
 +                        public void onHelp() {
 +                            getOutPrintWriter().println("protocol=" + PROTOCOL);
-+                            getOutPrintWriter().println("create W H DPI suspend rules capacity [committed|produced]");
-+                            getOutPrintWriter().println("pull GEN REQ MS PHASE [AFTER]");
++                            getOutPrintWriter().println("create W H DPI suspend rules capacity [committed|produced] [options]");
++                            getOutPrintWriter().println("control W H DPI suspend rate rules capacity [options]");
++                            getOutPrintWriter().println("options: --observation-timeout-ms N --encoding png|webp_lossless|rgba8888");
++                            getOutPrintWriter().println("pull GEN REQ PHASE [AFTER]");
 +                            getOutPrintWriter().println("think GEN PHASE OBS PUSH");
 +                            getOutPrintWriter().println("act GEN PHASE ACTION tap|swipe|text ...");
 +                            getOutPrintWriter().println("create|control|control-surface|status|pull|think|observe|stop"
@@ -2057,7 +2203,7 @@ index 0000000..0c4f33b
 +        return new String(line, 0, 36, StandardCharsets.US_ASCII);
 +    }
 +
-+    private int runCommand(ShellCommand shell, String command, long receivedNs,
++    private int runCommand(ShellCommand shell, String command, long receivedNs, long started,
 +            FileDescriptor authInput) {
 +        if (command == null || "help".equals(command)) {
 +            shell.onHelp();
@@ -2072,14 +2218,11 @@ index 0000000..0c4f33b
 +                final boolean suspend = integer(shell, 0, 1) == 1;
 +                final int controlRate = "control".equals(command) ? integer(shell, 0, 120) : -1;
 +                final var facts = new AgentDisplayFacts(shell.getNextArgRequired(), integer(shell, 1, 32));
-+                final String mode = controlRate < 0 ? shell.getNextArg() : null;
-+                if (mode != null && (!suspend || (!"committed".equals(mode)
-+                        && !"produced".equals(mode)))) {
-+                    throw new IllegalArgumentException("INVALID_DRAW_MODE");
-+                }
-+                rejectTrailing(shell);
++                final var options = AgentDisplayOptions.parse(shell::getNextArg,
++                        controlRate < 0 && suspend);
++                final String mode = options.mode();
 +                final Session session = create(width, height, density,
-+                        controlRate < 0 && suspend, controlRate, !"produced".equals(mode), facts);
++                        controlRate < 0 && suspend, controlRate, !"produced".equals(mode), facts, options);
 +                try {
 +                    final JSONObject result = status(session);
 +                    result.put("ownerToken", session.token);
@@ -2116,11 +2259,8 @@ index 0000000..0c4f33b
 +                }
 +                case "pull" -> {
 +                    final String request = identifier(shell.getNextArgRequired());
-+                    final int budget = integer(shell, 250, 5000);
 +                    final long phaseSeq = Long.parseLong(shell.getNextArgRequired());
-+                    final long elapsedMs = TimeUnit.NANOSECONDS.toMillis(
-+                            SystemClock.elapsedRealtimeNanos() - receivedNs);
-+                    final long deadline = deadline(budget) - elapsedMs;
++                    final var deadline = new Budget(session, request, started, Long.MAX_VALUE);
 +                    final String after = shell.getNextArg();
 +                    rejectTrailing(shell);
 +                    final AgentDisplayPhase.Ticket ticket;
@@ -2133,7 +2273,7 @@ index 0000000..0c4f33b
 +                    try {
 +                        final Delivery result = produce(session, ticket, request, deadline, after,
 +                                receivedNs, null);
-+                        markDelivery(session, ticket, result, shell.getOutFileDescriptor());
++                        markDelivery(session, ticket, result, shell.getOutFileDescriptor(), deadline);
 +                    } finally {
 +                        synchronized (session) {
 +                            session.pullReserved = false;
@@ -2216,7 +2356,8 @@ index 0000000..0c4f33b
 +    }
 +
 +    private Session create(int width, int height, int density, boolean suspend,
-+            int controlRate, boolean committedMode, AgentDisplayFacts facts) {
++            int controlRate, boolean committedMode, AgentDisplayFacts facts,
++                AgentDisplayOptions options) {
 +        final int user = ActivityManager.getCurrentUser();
 +        final String generation = UUID.randomUUID().toString();
 +        final Session session;
@@ -2229,7 +2370,7 @@ index 0000000..0c4f33b
 +                final var device = mDms.createAgentDisplay(generation, Process.SHELL_UID,
 +                        width, height, density, suspend);
 +                session = new Session(device, device.logicalId, null, generation, token,
-+                        user, suspend, committedMode, facts);
++                        user, suspend, committedMode, facts, options);
 +            } else {
 +                if (mControlDrain == null) {
 +                    final HandlerThread thread = new HandlerThread("AgentDisplay-control-sink");
@@ -2251,7 +2392,7 @@ index 0000000..0c4f33b
 +                    final var binding = mDms.createAgentControlDisplay(control.callback, config,
 +                            "virtual:com.android.shell,agent-control-" + generation);
 +                    session = new Session(binding.device(), binding.logicalId(), control,
-+                            generation, token, user, false, false, facts);
++                            generation, token, user, false, false, facts, options);
 +                } catch (RuntimeException e) {
 +                    control.sink.close();
 +                    throw e;
@@ -2391,6 +2532,8 @@ index 0000000..0c4f33b
 +
 +    private static JSONObject sessionFields(Session session) throws Exception {
 +        return new JSONObject().put("protocol", PROTOCOL).put("displayId", session.logicalId)
++                .put("observationTimeoutMs", session.observationTimeoutMs)
++                .put("encoding", session.encoding)
 +                .put("generation", session.generation).put("rules", session.facts.rules)
 +                .put("capacity", session.facts.capacity);
 +    }
@@ -2468,7 +2611,7 @@ index 0000000..0c4f33b
 +    }
 +
 +    // Send every wake before waiting. Each reply owns a separate pipe, including on timeout.
-+    private int draw(Session session, List<AgentWindow> windows, long deadline) throws Exception {
++    private int draw(Session session, List<AgentWindow> windows, Budget deadline) throws Exception {
 +        final List<ParcelFileDescriptor> readers = new ArrayList<>();
 +        try {
 +            for (AgentWindow window : windows) {
@@ -2478,12 +2621,13 @@ index 0000000..0c4f33b
 +                    if (source == null) continue;
 +                    epoch = source.epoch;
 +                }
++                deadline.left("sendWindow");
 +                final var pipe = ParcelFileDescriptor.createPipe();
 +                readers.add(pipe[0]);
 +                try (var out = pipe[1]) {
 +                    window.client().executeCommand("AGENT_DISPLAY_VIEW_STATE",
 +                            session.logicalId + (session.committedMode ? ":frame:" : ":frameProduced:")
-+                                    + epoch, out);
++                                    + epoch + ":" + deadline.end, out);
 +                }
 +            }
 +            int drawn = 0;
@@ -2491,13 +2635,15 @@ index 0000000..0c4f33b
 +                final StructPollfd poll = new StructPollfd();
 +                poll.fd = reader.getFileDescriptor();
 +                poll.events = (short) (OsConstants.POLLIN | OsConstants.POLLHUP);
-+                if (Os.poll(new StructPollfd[]{poll}, remaining(deadline)) == 0) {
-+                    throw new IOException("DRAW_TIMEOUT");
++                if (Os.poll(new StructPollfd[]{poll}, deadline.left("window")) == 0) {
++                    throw deadline.failure("DRAW_TIMEOUT", "window");
 +                }
 +                final byte[] data = new byte[256];
 +                final int count = Os.read(poll.fd, data, 0, data.length);
 +                if (count <= 0) throw new IOException("WINDOW_GONE");
 +                final String result = new String(data, 0, count, StandardCharsets.US_ASCII).trim();
++                if ("TIMEOUT".equals(result)) throw deadline.failure("DRAW_TIMEOUT", "reply");
++                deadline.left("reply");
 +                if ("DRAWN".equals(result)) drawn++;
 +                else if (!"UNSUPPORTED".equals(result) && !"ENROLLMENT_PENDING".equals(result)) {
 +                    throw new IOException("DRAW_" + result);
@@ -2541,13 +2687,13 @@ index 0000000..0c4f33b
 +    }
 +
 +    private Delivery produce(Session session, AgentDisplayPhase.Ticket ticket, String request,
-+            long deadline, String afterAction, long receivedNs, FileDescriptor peer)
++            Budget deadline, String afterAction, long receivedNs, FileDescriptor peer)
 +            throws Exception {
 +        synchronized (session) {
 +            checkPhase(session, ticket);
 +        }
-+        if (!session.producer.tryLock(remaining(deadline), TimeUnit.MILLISECONDS)) {
-+            throw new IOException("PRODUCER_BUSY");
++        if (!session.producer.tryLock(deadline.left("queue"), TimeUnit.MILLISECONDS)) {
++            throw deadline.failure("PRODUCER_BUSY", "queue");
 +        }
 +        final long dequeuedNs = SystemClock.elapsedRealtimeNanos();
 +        AgentDisplayDemand.Lease lease = null;
@@ -2556,6 +2702,7 @@ index 0000000..0c4f33b
 +            synchronized (session) {
 +                checkPhase(session, ticket);
 +            }
++            deadline.left("locked");
 +            if (peer != null && disconnected(peer)) throw new IOException("SUBSCRIPTION_DISCONNECTED");
 +            synchronized (session) {
 +                session.phase.capturing(ticket);
@@ -2564,6 +2711,7 @@ index 0000000..0c4f33b
 +            }
 +            synchronized (session) {
 +                checkDemand(session, lease);
++                deadline.left("wake");
 +                if (session.suspend) phaseEvidence(session, "wakeRequested", ticket);
 +            }
 +            if (session.suspend) mDms.setAgentDisplaySuspended((AgentDisplayAdapter.Device) session.device, false);
@@ -2580,7 +2728,7 @@ index 0000000..0c4f33b
 +            }
 +            final int drawn = session.suspend ? draw(session, windows, deadline) : 0;
 +            final long captureStart = SystemClock.elapsedRealtimeNanos();
-+            final Capture png = capture(session, lease, display, deadline);
++            final Capture captured = capture(session, lease, display, deadline);
 +            final JSONObject metadata = displayFields(session, display)
 +                        .put("requestId", request).put("drawnWindows", drawn)
 +                        .put("captureStatus", "CAPTURED")
@@ -2588,12 +2736,12 @@ index 0000000..0c4f33b
 +                        .put("trigger", ticket.push() ? "PUSH" : "PULL")
 +                        .put("requestReceivedNs", receivedNs).put("producerDequeuedNs", dequeuedNs)
 +                        .put("renderRequestedNs", renderRequestedNs)
-+                        .put("captureStartNs", captureStart).put("captureBufferId", png.bufferId).put("captureEndNs", png.bufferReadyNs)
-+                        .put("encodingEndNs", png.encodingEndNs)
++                        .put("captureStartNs", captureStart).put("captureBufferId", captured.bufferId).put("captureEndNs", captured.bufferReadyNs)
++                        .put("encodingEndNs", captured.encodingEndNs)
 +                        .put("afterActionId", afterAction == null ? JSONObject.NULL : afterAction);
 +            synchronized (session) {
 +                checkDemand(session, lease);
-+                remaining(deadline);
++                deadline.left("metadata");
 +                if (!session.windows.stream().allMatch(w -> permittedWindow(session, w))) {
 +                    throw new SecurityException("SECURE_OR_CROSS_USER_WINDOW");
 +                }
@@ -2604,7 +2752,7 @@ index 0000000..0c4f33b
 +                session.lastError = "";
 +                factFields(session, metadata, true);
 +            }
-+            return new Delivery(metadata, png.image);
++            return new Delivery(metadata, captured.image);
 +        } catch (Exception e) {
 +            synchronized (session) {
 +                session.lastError = e.getMessage();
@@ -2631,7 +2779,7 @@ index 0000000..0c4f33b
 +    }
 +
 +    private Capture capture(Session session, AgentDisplayDemand.Lease lease, DisplayInfo info,
-+            long deadline) throws Exception {
++            Budget deadline) throws Exception {
 +        final AgentDisplayPhase.Ticket ticket = lease.ticket();
 +        final CountDownLatch notified = new CountDownLatch(1);
 +        final Object captureLock = new Object();
@@ -2645,6 +2793,7 @@ index 0000000..0c4f33b
 +                .build();
 +        Trace.instant(Trace.TRACE_TAG_WINDOW_MANAGER, "AgentDisplay#captureRequested d=" + session.logicalId + " s=" + ticket.seq());
 +        final var listener = new ScreenCaptureListener((buffer, status) -> {
++            deadline.event("listener", 0);
 +            synchronized (captureLock) {
 +                if (done[0]) {
 +                    closeBuffer(buffer);
@@ -2654,16 +2803,22 @@ index 0000000..0c4f33b
 +                error[0] = status;
 +                notified.countDown();
 +            }
-+        }, remaining(deadline));
++        }, deadline.left("listenerSetup"));
 +        try {
 +            try {
 +                synchronized (session) {
 +                    checkDemand(session, lease);
 +                    phaseEvidence(session, "captureRequested", ticket);
 +                }
-+                ScreenCaptureInternal.captureDisplay(args, listener);
-+                if (!notified.await(remaining(deadline), TimeUnit.MILLISECONDS)) {
-+                    throw new IOException("CAPTURE_TIMEOUT");
++                deadline.left("sfRequest");
++                Trace.traceBegin(Trace.TRACE_TAG_WINDOW_MANAGER, "AgentDisplay#sf");
++                try {
++                    ScreenCaptureInternal.captureDisplay(args, listener);
++                    if (!notified.await(deadline.left("sfWait"), TimeUnit.MILLISECONDS)) {
++                        throw deadline.failure("CAPTURE_TIMEOUT", "sfWait");
++                    }
++                } finally {
++                    Trace.traceEnd(Trace.TRACE_TAG_WINDOW_MANAGER);
 +                }
 +            } finally {
 +                synchronized (captureLock) {
@@ -2672,7 +2827,10 @@ index 0000000..0c4f33b
 +            }
 +            final long bufferReady = SystemClock.elapsedRealtimeNanos();
 +            final ScreenshotHardwareBuffer buffer = received[0];
-+            remaining(deadline);
++            deadline.left("sfResult");
++            if (error[0] == -OsConstants.ETIMEDOUT) {
++                throw deadline.failure("CAPTURE_TIMEOUT", "fence");
++            }
 +            if (error[0] != 0 || buffer == null || buffer.containsSecureLayers()) {
 +                throw new IOException("CAPTURE_FAILED_" + error[0]);
 +            }
@@ -2680,7 +2838,14 @@ index 0000000..0c4f33b
 +                phaseEvidence(session, "captured", ticket);
 +                checkDemand(session, lease);
 +            }
-+            final Bitmap hardware = buffer.asBitmap();
++            deadline.left("asBitmap");
++            final Bitmap hardware;
++            Trace.traceBegin(Trace.TRACE_TAG_WINDOW_MANAGER, "AgentDisplay#asBitmap");
++            try {
++                hardware = buffer.asBitmap();
++            } finally {
++                Trace.traceEnd(Trace.TRACE_TAG_WINDOW_MANAGER);
++            }
 +            if (hardware == null) {
 +                throw new IOException("BUFFER_UNREADABLE");
 +            }
@@ -2689,7 +2854,15 @@ index 0000000..0c4f33b
 +                        || hardware.getHeight() != info.logicalHeight) {
 +                    throw new IOException("CAPTURE_SIZE_MISMATCH");
 +                }
-+                final Bitmap pixels = hardware.copy(Bitmap.Config.ARGB_8888, false);
++                AgentDisplayOptions.imageBytes(hardware.getWidth(), hardware.getHeight());
++                deadline.left("copy");
++                final Bitmap pixels;
++                Trace.traceBegin(Trace.TRACE_TAG_WINDOW_MANAGER, "AgentDisplay#copy");
++                try {
++                    pixels = hardware.copy(Bitmap.Config.ARGB_8888, false);
++                } finally {
++                    Trace.traceEnd(Trace.TRACE_TAG_WINDOW_MANAGER);
++                }
 +                if (pixels == null) {
 +                    throw new IOException("PIXEL_COPY_FAILED");
 +                }
@@ -2697,17 +2870,16 @@ index 0000000..0c4f33b
 +                    synchronized (session) {
 +                        checkDemand(session, lease);
 +                    }
-+                    final var png = new ByteArrayOutputStream();
-+                    if (!pixels.compress(Bitmap.CompressFormat.PNG, 100, png)
-+                            || png.size() > MAX_PNG_BYTES) {
-+                        throw new IOException("PNG_ENCODE_FAILED");
-+                    }
++                    deadline.left("copyEnd");
++                    deadline.left("encode");
++                    final byte[] image = encode(pixels, session.encoding, deadline);
++                    deadline.event("encoded", image.length);
 +                    synchronized (session) {
 +                        phaseEvidence(session, "encoded", ticket);
 +                        checkDemand(session, lease);
 +                    }
-+                    remaining(deadline);
-+                    return new Capture(png.toByteArray(), buffer.getHardwareBuffer().getId(),
++                    deadline.left("encoded");
++                    return new Capture(image, buffer.getHardwareBuffer().getId(),
 +                            bufferReady, SystemClock.elapsedRealtimeNanos());
 +                } finally {
 +                    pixels.recycle();
@@ -2720,6 +2892,49 @@ index 0000000..0c4f33b
 +        }
 +    }
 +
++    private static byte[] encode(Bitmap pixels, String encoding, Budget deadline) throws IOException {
++        if ("rgba8888".equals(encoding)) {
++            Trace.traceBegin(Trace.TRACE_TAG_WINDOW_MANAGER, "AgentDisplay#rgba");
++            try {
++                final int w = pixels.getWidth();
++                final int h = pixels.getHeight();
++                final byte[] image = new byte[AgentDisplayOptions.imageBytes(w, h)];
++                final int[] row = new int[w];
++                for (int y = 0; y < h; y++) {
++                    if ((y & 63) == 0 && SystemClock.uptimeMillis() >= deadline.end) {
++                        throw deadline.failure("DEADLINE_EXCEEDED", "rgba");
++                    }
++                    pixels.getPixels(row, 0, w, 0, y, w, 1);
++                    AgentDisplayOptions.pack(row, image, y * w * 4);
++                }
++                return image;
++            } finally {
++                Trace.traceEnd(Trace.TRACE_TAG_WINDOW_MANAGER);
++            }
++        }
++        final boolean webp = "webp_lossless".equals(encoding);
++        final var bytes = new ByteArrayOutputStream();
++        Trace.traceBegin(Trace.TRACE_TAG_WINDOW_MANAGER,
++                webp ? "AgentDisplay#webp" : "AgentDisplay#png");
++        try {
++            if (!pixels.compress(webp ? Bitmap.CompressFormat.WEBP_LOSSLESS
++                    : Bitmap.CompressFormat.PNG, webp ? 50 : 100, bytes)
++                    || bytes.size() == 0 || bytes.size() > MAX_IMAGE_BYTES) {
++                throw new IOException("IMAGE_ENCODE_FAILED");
++            }
++        } finally {
++            Trace.traceEnd(Trace.TRACE_TAG_WINDOW_MANAGER);
++        }
++        deadline.left("compressEnd");
++        deadline.left("toByteArray");
++        Trace.traceBegin(Trace.TRACE_TAG_WINDOW_MANAGER, "AgentDisplay#toByteArray");
++        try {
++            return bytes.toByteArray();
++        } finally {
++            Trace.traceEnd(Trace.TRACE_TAG_WINDOW_MANAGER);
++        }
++    }
++
 +    private static void closeBuffer(ScreenshotHardwareBuffer buffer) {
 +        if (buffer != null && buffer.getHardwareBuffer() != null) {
 +            buffer.getHardwareBuffer().close();
@@ -2727,13 +2942,23 @@ index 0000000..0c4f33b
 +    }
 +
 +    private static void markDelivery(Session session, AgentDisplayPhase.Ticket ticket,
-+            Delivery delivery, FileDescriptor out) throws Exception {
++            Delivery delivery, FileDescriptor out, Budget deadline) throws Exception {
 +        synchronized (session) {
 +            checkPhase(session, ticket);
 +            if (ticket.push() && session.phase.pending() && delivery.image.length != 0) return;
++            deadline.left("deliver");
 +            phaseEvidence(session, "writeStarted", ticket);
 +        }
-+        write(session, out, delivery);
++        Trace.traceBegin(Trace.TRACE_TAG_WINDOW_MANAGER, "AgentDisplay#write");
++        try {
++            write(session, out, delivery);
++            deadline.event("written", delivery.image.length);
++        } catch (Exception e) {
++            deadline.event("writeFailed", 0);
++            throw e;
++        } finally {
++            Trace.traceEnd(Trace.TRACE_TAG_WINDOW_MANAGER);
++        }
 +        synchronized (session) {
 +            phaseEvidence(session, delivery.image.length == 0 ? "failureDelivered" : "delivered", ticket);
 +        }
@@ -2785,10 +3010,11 @@ index 0000000..0c4f33b
 +                    continue;
 +                }
 +                try {
-+                    final Delivery delivery = produce(session, ticket, UUID.randomUUID().toString(),
-+                            Math.min(end, deadline(DEFAULT_DEADLINE_MS)), null,
++                    final String request = UUID.randomUUID().toString();
++                    final var deadline = new Budget(session, request, SystemClock.uptimeMillis(), end);
++                    final Delivery delivery = produce(session, ticket, request, deadline, null,
 +                            SystemClock.elapsedRealtimeNanos(), out);
-+                    markDelivery(session, ticket, delivery, out);
++                    markDelivery(session, ticket, delivery, out, deadline);
 +                } catch (Exception error) {
 +                    synchronized (session) {
 +                        if (session.phase.current(ticket)) throw error;
@@ -3013,11 +3239,48 @@ index 0000000..0c4f33b
 +    }
 +
 +    private static int remaining(long deadline) throws IOException {
-+        final long left = deadline - SystemClock.uptimeMillis();
-+        if (left <= 0) {
-+            throw new IOException("DEADLINE_EXCEEDED");
++        return AgentDisplayOptions.remaining(deadline, SystemClock.uptimeMillis());
++    }
++
++    private static final class Budget {
++        final long end;
++        final int id;
++        final int display;
++        final int budget;
++        final boolean subscription;
++
++        Budget(Session session, String request, long start, long limit) {
++            id = request.hashCode();
++            display = session.logicalId;
++            budget = session.observationTimeoutMs;
++            end = AgentDisplayOptions.end(start, budget, limit);
++            subscription = end == limit;
++            event("entry", 0);
 +        }
-+        return (int) left;
++
++        void event(String stage, int bytes) {
++            if (Trace.isTagEnabled(Trace.TRACE_TAG_WINDOW_MANAGER)) {
++                Trace.instant(Trace.TRACE_TAG_WINDOW_MANAGER, "AgentDisplay#budget d=" + display
++                        + " id=" + id + " stage=" + stage + " ms=" + budget
++                        + " left=" + (end - SystemClock.uptimeMillis()) + " bytes=" + bytes
++                        + " end=" + end + " sub=" + (subscription ? 1 : 0));
++            }
++        }
++
++        int left(String stage) throws IOException {
++            event(stage, 0);
++            try {
++                return remaining(end);
++            } catch (IOException e) {
++                throw failure("DEADLINE_EXCEEDED", stage);
++            }
++        }
++
++        IOException failure(String code, String stage) {
++            event("timeout_" + stage, 0);
++            return new IOException(code + " stage=" + stage
++                    + (subscription ? " limit=subscription" : " limit=observation"));
++        }
 +    }
 +
 +    private static void write(Session session, FileDescriptor out, Delivery delivery)
@@ -3049,8 +3312,9 @@ index 0000000..0c4f33b
 +            if (session.closed) {
 +                throw new IOException("DISPLAY_CLOSED");
 +            }
-+            if (Os.poll(fds, remaining(deadline)) == 0) {
-+                throw new IOException("TRANSPORT_BACKPRESSURE");
++            final long left = deadline - SystemClock.uptimeMillis();
++            if (left <= 0 || Os.poll(fds, (int) left) == 0) {
++                throw new IOException("TRANSPORT_BACKPRESSURE stage=write limit=write");
 +            }
 +            if ((poll.revents & (OsConstants.POLLHUP | OsConstants.POLLERR
 +                    | OsConstants.POLLNVAL)) != 0) {
@@ -3068,7 +3332,7 @@ index 0000000..0c4f33b
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java b/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java
 new file mode 100644
-index 0000000..e0ee5db
+index 00000000..e0ee5dbb
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java
 @@ -0,0 +1,89 @@
@@ -3162,7 +3426,7 @@ index 0000000..e0ee5db
 +    }
 +}
 diff --git a/services/core/java/com/android/server/display/DisplayDeviceInfo.java b/services/core/java/com/android/server/display/DisplayDeviceInfo.java
-index 7450dff..5cd284c 100644
+index 7450dffc..5cd284c1 100644
 --- a/services/core/java/com/android/server/display/DisplayDeviceInfo.java
 +++ b/services/core/java/com/android/server/display/DisplayDeviceInfo.java
 @@ -203,6 +203,9 @@ final class DisplayDeviceInfo {
@@ -3176,7 +3440,7 @@ index 7450dff..5cd284c 100644
       * Touch attachment: Display does not receive touch.
       */
 diff --git a/services/core/java/com/android/server/display/DisplayManagerService.java b/services/core/java/com/android/server/display/DisplayManagerService.java
-index ed92dd7..bdd7126 100644
+index ed92dd7e..bdd71260 100644
 --- a/services/core/java/com/android/server/display/DisplayManagerService.java
 +++ b/services/core/java/com/android/server/display/DisplayManagerService.java
 @@ -734,6 +734,9 @@ public final class DisplayManagerService extends SystemService {
@@ -3296,7 +3560,7 @@ index ed92dd7..bdd7126 100644
                      err, args, callback, resultReceiver);
          }
 diff --git a/services/core/java/com/android/server/display/DisplayManagerShellCommand.java b/services/core/java/com/android/server/display/DisplayManagerShellCommand.java
-index 85f503f..b879ef0 100644
+index 85f503f4..b879ef0b 100644
 --- a/services/core/java/com/android/server/display/DisplayManagerShellCommand.java
 +++ b/services/core/java/com/android/server/display/DisplayManagerShellCommand.java
 @@ -146,6 +146,9 @@ class DisplayManagerShellCommand extends ShellCommand {
@@ -3310,7 +3574,7 @@ index 85f503f..b879ef0 100644
          pw.println("    Show notification for one of the following types: " + NOTIFICATION_TYPES);
          pw.println("  cancel-notifications");
 diff --git a/services/core/java/com/android/server/display/LogicalDisplay.java b/services/core/java/com/android/server/display/LogicalDisplay.java
-index 5aeb238..f579cec 100644
+index 5aeb238f..f579ceca 100644
 --- a/services/core/java/com/android/server/display/LogicalDisplay.java
 +++ b/services/core/java/com/android/server/display/LogicalDisplay.java
 @@ -470,6 +470,12 @@ final class LogicalDisplay {
@@ -3344,7 +3608,7 @@ index 5aeb238..f579cec 100644
          // Set the color mode and allowed display mode.
          if (device == mPrimaryDisplayDevice) {
 diff --git a/services/core/java/com/android/server/wm/InputMonitor.java b/services/core/java/com/android/server/wm/InputMonitor.java
-index 2dcdc02..30437c8 100644
+index 2dcdc020..30437c80 100644
 --- a/services/core/java/com/android/server/wm/InputMonitor.java
 +++ b/services/core/java/com/android/server/wm/InputMonitor.java
 @@ -599,6 +599,7 @@ final class InputMonitor {
@@ -3356,7 +3620,7 @@ index 2dcdc02..30437c8 100644
              if (!mUpdateInputWindowsImmediately) {
                  mDisplayContent.getPendingTransaction().merge(mInputTransaction);
 diff --git a/services/core/java/com/android/server/wm/Session.java b/services/core/java/com/android/server/wm/Session.java
-index 885a875..5f93bf6 100644
+index 885a875a..5f93bf60 100644
 --- a/services/core/java/com/android/server/wm/Session.java
 +++ b/services/core/java/com/android/server/wm/Session.java
 @@ -195,6 +195,14 @@ class Session extends IWindowSession.Stub implements IBinder.DeathRecipient {
@@ -3375,7 +3639,7 @@ index 885a875..5f93bf6 100644
          return mCanCreateSystemApplicationOverlay;
      }
 diff --git a/services/core/java/com/android/server/wm/WindowManagerInternal.java b/services/core/java/com/android/server/wm/WindowManagerInternal.java
-index 8931af7..e2b7dd9 100644
+index 8931af7c..e2b7dd91 100644
 --- a/services/core/java/com/android/server/wm/WindowManagerInternal.java
 +++ b/services/core/java/com/android/server/wm/WindowManagerInternal.java
 @@ -69,6 +69,18 @@ import java.util.concurrent.CompletableFuture;
@@ -3398,7 +3662,7 @@ index 8931af7..e2b7dd9 100644
      /**
       * Interface for accessibility features implemented by AccessibilityController inside
 diff --git a/services/core/java/com/android/server/wm/WindowManagerService.java b/services/core/java/com/android/server/wm/WindowManagerService.java
-index 686a220..9f71506 100644
+index 686a2208..9f715069 100644
 --- a/services/core/java/com/android/server/wm/WindowManagerService.java
 +++ b/services/core/java/com/android/server/wm/WindowManagerService.java
 @@ -8125,7 +8125,66 @@ public class WindowManagerService extends IWindowManager.Stub

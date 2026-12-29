@@ -75,7 +75,7 @@ adb -s "$DEVICE_SERIAL" shell getprop sys.boot_completed | tee "$BUILD_RECORD/pa
 adb -s "$DEVICE_SERIAL" shell cmd display agentdisplay help
 ```
 
-## Execution and protocol 6
+## Execution and protocol 7
 
 Use a matching host and guest. The client checks the shell version before allocating a display. Protocol 5 is reproducible at commit `96532d4979709257131178f488fdec765c65c662`. Use an isolated userdebug guest. Shell UID, owner token on stdin, current user, generation and display routing remain enforced. Secure and protected captures are denied.
 
@@ -113,7 +113,57 @@ bash tests/acceptance-matrix.sh "$DEVICE_SERIAL" build/out/matrix "$TRACE_PROCES
 
 F05 counts capture requests separately from real HWUI buffers and regular output. The VD controls run on the patched guest. Preserve an independent stock build for later comparisons. Host test results do not establish device correctness or performance.
 
-## On-demand draw synchronization (protocol 6)
+## Session observation options
+
+Use the same guest for all settings. Recreate just the affected session to change them.
+
+```python
+h = client.create(width=720, height=1280, density=320, suspend=True,
+                  observation_timeout_ms=10000, encoding="webp_lossless")
+frame = client.pull(h, phase_seq=h["phaseSeq"])
+# After an action use client.pull(h, after=action["actionId"], phase_seq=action["phaseSeq"]).
+```
+
+```text
+create W H DPI SUSPEND RULES CAPACITY [committed|produced] [OPTIONS]
+control W H DPI SUSPEND HZ RULES CAPACITY [OPTIONS]
+pull GENERATION REQUEST_ID PHASE_SEQ [AFTER_ACTION_ID]
+```
+
+Options in either order are `--observation-timeout-ms N` (1 through 2147483647,
+default 5000) and `--encoding png|webp_lossless|rgba8888` (default png).
+Both settings are echoed in creation, status and image metadata. The same
+options work with demo, acceptance, revision, system smoke and draw_sync.
+The frame carries two big-endian uint32 lengths, JSON then image bytes
+(up to 16 MiB). Keep the original .png, .webp or .rgba alongside its JSON.
+WebP lossless uses effort 50. Raw rows contain unpremultiplied RGBA bytes
+from getPixels, top first, stride width times four. Check transparent RGB
+and rounding separately. Use ordinary sRGB fixtures.
+
+Each Pull starts its uptime budget at shell entry, each Push at production.
+Lock, parallel window requests, capture, readback and encoding share it.
+Synchronous work may finish late and be rejected. Subscription expiry,
+the session lease and the caller's overall Runtime timeout still apply.
+Writing has a separate 5 s limit. Only Pull uses a host command timeout of
+max(15, budget in seconds + 10). Use wm, view and gfx tracing for
+AgentDisplay#budget and the capture, fence, copy, compression and write
+slices. Keep device elapsed time, uptime and host monotonic time separate.
+
+PNG and raw use the standard library. Install Pillow for WebP pixel checks.
+With the fixture installed, use a fresh output directory for every run.
+
+```sh
+python3 -m pip install Pillow
+python3 -c 'from PIL import features; assert features.check("webp")'
+python3 tests/observation_matrix.py --serial "$DEVICE_SERIAL" --out "$OUT/matrix7"
+```
+
+Add `--dry-run` to list the seven draw commands. A live run also interleaves
+default and 10000 ms sessions, checks a separate 1 ms request for timeout and
+demand cleanup, then checks both survivors. An unexpected success is reported
+without retry. Each tap or move scores only the first resulting image.
+
+## On-demand draw synchronization (protocol 7)
 
 For a suspended AgentDisplay, Pull and selective Push share the same wake path.
 The default window reply requires both HWUI buffer production and a commit
@@ -124,10 +174,10 @@ The service still uses one shared deadline across windows. This does not
 guarantee that an application has handled an asynchronous action or painted
 the expected pixels. VD and always-drawing displays have no such wake request.
 
-On userdebug, suspended `create W H DPI 1 rules capacity` accepts a final
+On userdebug, suspended `create W H DPI 1 rules capacity` accepts an
 optional `committed` (default) or `produced` (legacy comparison) argument.
 The session fixes this mode at creation. The legacy path skips the marker.
-The production client sends no extra argument.
+Place the mode before named options. VD and always-drawing AD reject an explicit mode.
 
 With the fixture installed, run one independent tap or read-only move per
 fresh directory. These tests stop the fixture and release the test display.

@@ -11,6 +11,7 @@ import subprocess
 import time
 from uuid import uuid4
 
+import observation
 from agentdisplay import Client, print_json, save_frame
 from event_loop import Runtime
 from fixture_pixels import decode, state_code, target_center
@@ -77,6 +78,7 @@ def run(client, handle, mode, out, think_seconds, *, late_planner=False, timeout
     print_json(save_frame(initial, out))
     movement_sent = False
     completed = []
+    saved = {}
 
     def record(row):
         nonlocal movement_sent
@@ -98,11 +100,12 @@ def run(client, handle, mode, out, think_seconds, *, late_planner=False, timeout
         if mode == "phases" and metadata.get("afterActionId"):
             width, height = metadata["width"], metadata["height"]
             return "swipe", width / 2, height - 147, width / 2, height - 294, 520
-        return await asyncio.to_thread(lambda: target_center(decode(frame[1])))
+        return await asyncio.to_thread(lambda: target_center(decode(frame)))
 
     class Recorder(DeviceTransport):
         def pull_after(self, action_id, phase_seq):
             result = super().pull_after(action_id, phase_seq)
+            saved[result[0]["observationId"]] = result[0]
             print_json(save_frame(result, self.output))
             return result
 
@@ -113,8 +116,9 @@ def run(client, handle, mode, out, think_seconds, *, late_planner=False, timeout
                                      timeout=timeout if timeout is not None else max(25, 5 * think_seconds)))
     events = fixture_events(client, handle["displayId"], run_id)
     for action, updated in completed:
-        path = out / (handle["generation"] + "-" + updated["observationId"] + ".png")
-        code = state_code(decode(path.read_bytes()))
+        updated = saved[updated["observationId"]]
+        path = observation.path(out, updated)
+        code = state_code(decode((updated, path.read_bytes())))
         kind = "swipe_ack" if action["actionType"] == "swipe" else "tap_ack"
         ack = [event for event in events if event["kind"] == kind
                and action["dispatchNs"] <= event["guestNs"] <= updated["captureStartNs"]]
@@ -149,6 +153,7 @@ def main():
     parser.add_argument("--late-planner", action="store_true")
     parser.add_argument("--timeout", type=float, help="Overall Runtime deadline in seconds")
     policy.options(parser)
+    observation.options(parser)
     args = parser.parse_args()
     if args.policy == "pull-only" and args.mode != "loop":
         parser.error("Use --mode loop with --policy pull-only")
@@ -159,7 +164,7 @@ def main():
     print_json(client.policy.describe())
     if args.timeout is not None and not 0 < args.timeout <= 120:
         parser.error("--timeout must be in (0, 120]")
-    handle = client.create()
+    handle = client.create(**observation.selected(args))
     try:
         run(client, handle, args.mode, args.out, think, late_planner=args.late_planner,
             timeout=args.timeout)

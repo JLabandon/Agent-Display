@@ -1,4 +1,4 @@
-"""Decode the fixture's cropped test markers from a hardware PNG. No OS trigger uses this."""
+"""Decode the fixture's cropped test markers from a hardware capture. No OS trigger uses this."""
 from dataclasses import dataclass
 import struct
 import zlib
@@ -27,7 +27,28 @@ def paeth(a, b, c):
     return b if db <= dc else c
 
 
-def decode(png):
+def decode(frame):
+    import time
+    import observation
+    md, data = frame
+    md["hostDecodeStartNs"] = time.monotonic_ns()
+    try:
+        observation.check_image(md, data)
+        if md["encoding"] == "png":
+            return _decode_png(data)
+        w, h = md["width"], md["height"]
+        if md["encoding"] == "webp_lossless":
+            from io import BytesIO
+            from PIL import Image
+            with Image.open(BytesIO(data), formats=["WEBP"]) as image:
+                data = image.convert("RGBA").tobytes()
+        stride = w * 4
+        return Pixels(w, h, 4, tuple(data[i:i+stride] for i in range(0, len(data), stride)))
+    finally:
+        md["hostDecodeEndNs"] = time.monotonic_ns()
+
+
+def _decode_png(png):
     if not png.startswith(PNG_MAGIC):
         raise ValueError("Expected a PNG")
     offset, compressed, image_size = 8, bytearray(), None

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""R1–R8 on a protocol 6 guest. The oracle is never a planner input."""
+"""R1–R8 on a protocol 7 guest. The oracle is never a planner input."""
 import argparse
 import asyncio
 from contextlib import redirect_stdout
@@ -12,6 +12,7 @@ from acceptance import (Trial, Client, COMPONENTS, FIXTURE, require, wait_until,
 from demo import DeviceTransport
 from event_loop import Runtime
 from policy import Policy
+import observation
 from agentdisplay import save_frame
 from fixture_pixels import matches
 
@@ -40,7 +41,7 @@ class Checks(Trial):
                 if mode == "warm":
                     require(current and current == pid, "Fixture process was not warm")
                 pid = current
-                require(state_code(decode(first[1])) >> 11 == 1, "Wrong fixture")
+                require(state_code(decode(first)) >> 11 == 1, "Wrong fixture")
                 status = self.ready(h)
                 if delay:
                     ev = self.events(h)
@@ -107,17 +108,17 @@ class Checks(Trial):
                     await asyncio.to_thread(self.stimulate, h, change)
                     if immediate or (change == "insert" and policy.name != "pull-only"
                                      and policy.table["ADDED"] == "immediate"):
-                        await asyncio.wait_for(gate.wait(), 12)
+                        await asyncio.wait_for(gate.wait(), max(12, h["observationTimeoutMs"]/1000 + 10))
                 if stimulus in ("paint", "pass", "insert"):
                     await asyncio.sleep(.35)
             elif not gate.is_set() and md["trigger"] == "PUSH":
                 gate.set()
-                await asyncio.wait_for(discarded.wait(), 5)
+                await asyncio.wait_for(discarded.wait(), max(5, h["observationTimeoutMs"]/1000 + 10))
                 require(not any(x["event"] == "action_started" for x in trace),
                         "Late planner dispatched input")
                 if stimulus == "temporary":
                     await asyncio.sleep(4)
-            return await asyncio.to_thread(lambda: target_center(decode(image)))
+            return await asyncio.to_thread(lambda: target_center(decode((md, image))))
 
         runtime = Runtime(Transport(self.client, h, self.out), planner, record, cancel_planner=False)
         result = asyncio.run(runtime.run(first, subscribe=policy.name != "pull-only",
@@ -154,7 +155,7 @@ class Checks(Trial):
         print_json(dict(stimulus=stimulus, planners=len(entries), extraPlans=len(entries)-rounds,
                         rounds=rounds, pushes=len(pushes), demands=demand, delivered=len(messages)))
         if stimulus == "insert":
-            image = decode(result[1][1])
+            image = decode(result[1])
             require(any(matches(image.color(x, y), (0, 0, 255))
                         for y in range(0, 240, 8) for x in range(0, 260, 8)),
                     "Added row absent from the next Pull")
@@ -170,8 +171,8 @@ class Checks(Trial):
             require(not pushes and demand == 0 and len(entries) == rounds and len(actions) == rounds,
                     "Unexpected observation or inference")
         if stimulus in ("modal", "temporary"):
-            path = self.out / (h["generation"] + "-" + entries[1]["observationId"] + ".png")
-            require(decode(path.read_bytes()).rows != decode(first[1]).rows,
+            path = observation.path(self.out, entries[1])
+            require(decode((entries[1], path.read_bytes())).rows != decode(first).rows,
                     "Modal Push repeated the old pixels")
         if stimulus in ("THINK", "ACT", "OBSERVE", "temporary", "compare", "burst"):
             expected = 2 if stimulus == "burst" else 1
@@ -191,7 +192,7 @@ class Checks(Trial):
                 swipe = outcomes[0][0]
                 require(swipe["dispatchNs"] <= show[0] < hide[0] <= swipe["dispatchEndNs"],
                         "Message outside swipe")
-            pixels = decode((self.out / (h["generation"] + "-" + entries[1]["observationId"] + ".png")).read_bytes())
+            pixels = decode((entries[1], observation.path(self.out, entries[1]).read_bytes()))
             require(not any(matches(pixels.color(x, y), (249, 115, 22))
                             for y in range(0, pixels.height, 8) for x in range(0, pixels.width, 8)),
                     "Live feedback still visible")
@@ -226,6 +227,7 @@ def main():
     parser.add_argument("--serial", required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--cases", nargs="+", choices=CASES, default=CASES)
+    observation.options(parser)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
     results = []

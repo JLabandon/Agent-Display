@@ -15,6 +15,7 @@ from uuid import uuid4
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "runtime"))
 import policy
+import observation
 from agentdisplay import Client, print_json, save_frame
 from demo import COMPONENT, FIXTURE, fixture_events, run
 from fixture_pixels import decode, state_code, target_center
@@ -65,6 +66,8 @@ class Trial:
 
     @contextmanager
     def display(self, **config):
+        if self.options is not None:
+            config = {**observation.selected(self.options), **config}
         handle = self.client.create(**config)
         try:
             print_json(dict(display={k: v for k, v in handle.items() if k != "ownerToken"}))
@@ -109,10 +112,10 @@ class Trial:
         require("result=1" in output, "Fixture stimulus did not reach the selected display")
 
     def ack(self, display, action, frame, kind):
-        md, png = frame
+        md, payload = frame
         events = [e for e in self.events(display) if e["kind"] == kind
                   and action["dispatchNs"] <= e["guestNs"] <= md["captureStartNs"]]
-        observed = state_code(decode(png))
+        observed = state_code(decode(frame))
         print_json(dict(ack=kind, imageState=observed, events=events,
                         drawn=md["drawnWindows"]))
         require(events and events[-1]["state"] == observed,
@@ -126,7 +129,7 @@ class Trial:
         before = frame[0]
         if phase_seq is None:
             phase_seq = before["phaseSeq"] if before["phase"] == "THINK" else self.begin(display, frame)
-        result = self.client.act(display, *target_center(decode(frame[1])),
+        result = self.client.act(display, *target_center(decode(frame)),
                                  phase_seq=phase_seq)
         print_json(result)
         require(result["dispatchStatus"] == "INPUT_FINISHED", "Tap rejected")
@@ -162,8 +165,8 @@ class Trial:
     def next_push(self, stream, kinds):
         for frame in stream:
             self.save(frame)
-            md, png = frame
-            if md.get("trigger") == "PUSH" and png:
+            md, payload = frame
+            if md.get("trigger") == "PUSH" and payload:
                 return frame
         raise RuntimeError(f"No combined event/screenshot for {kinds}")
 
@@ -174,7 +177,7 @@ class Trial:
             (self.out / "display.txt").write_text(raw)
             require("AgentDisplayAdapter" in raw and display["captureLocator"] in raw,
                     "Adapter or display binding missing")
-            require(state_code(decode(frame[1])) >> 11 == 1, "Wrong fixture on display")
+            require(state_code(decode(frame)) >> 11 == 1, "Wrong fixture on display")
             self.tap(display, frame)
         reject(lambda: self.client.status(display), "INVALID_HANDLE")
         wait_until(lambda: display["captureLocator"] not in
@@ -337,7 +340,7 @@ class Trial:
                         seq = self.begin(display, frame)
                         start = frame[0]["encodingEndNs"]
                         time.sleep(self.options.think)
-                        action = self.client.act(display, *target_center(decode(frame[1])),
+                        action = self.client.act(display, *target_center(decode(frame)),
                                                  phase_seq=seq)
                         print_json(dict(mode=mode, action=action))
                         require(action["dispatchStatus"] == "INPUT_FINISHED",
@@ -418,12 +421,12 @@ class Trial:
             if kind == "ime":
                 extras += ("--ez", "input", "true")
             first = self.launch(display, extra=extras)
-            reference = decode(first[1])
+            reference = decode(first)
             with self.stream(display, first) as stream:
                 self.stimulate(display, kind)
                 pushed = self.next_push(stream, ("WIDGET", "WINDOW"))
                 md, image = pushed
-                pixels = decode(image)
+                pixels = decode((md, image))
                 observed = state_code(pixels)
                 matching = [event for event in self.events(display)
                             if event["kind"] == "change_" + kind and event["state"] == observed
@@ -440,7 +443,7 @@ class Trial:
                     restored = self.next_push(stream, ("WIDGET",))
                     require(int(restored[0]["observationId"]) > int(md["observationId"])
                             and restored[0]["captureStatus"] == "CAPTURED"
-                            and target_center(decode(restored[1])) == original,
+                            and target_center(decode(restored)) == original,
                             "Separately committed A→B→A change was lost")
                 elif kind in {"disable", "remove"}:
                     try:
@@ -462,7 +465,7 @@ class Trial:
         with self.display() as display, self.display() as neighbor:
             self.launch(neighbor, component=COMPONENTS[1])
             first = self.launch(display, scene="W2", extra=("--ez", "repeat_notice", "true"))
-            original = target_center(decode(first[1]))
+            original = target_center(decode(first))
             with self.stream(display, first):
                 self.stimulate(display, "bounce")
                 self.stimulate(neighbor, "move")
@@ -480,7 +483,7 @@ class Trial:
                 require(not counts.get("THINK.confirmed") and not counts.get("THINK.pushDemand.THINK"),
                         "Visual changes or another display caused a target event")
                 self.client.observe(display, status["phaseSeq"])
-                require(target_center(decode(self.pull(display)[1])) == original,
+                require(target_center(decode(self.pull(display))) == original,
                         "The same-turn fixture did not restore the original target")
 
     def f09(self):
@@ -524,7 +527,7 @@ class Trial:
             reject(lambda: self.client.status(display), "INVALID_HANDLE")
             self.tap(replacement, self.launch(replacement))
 
-        closing_display = self.client.create()
+        closing_display = self.client.create(**observation.selected(self.options))
         released = False
         try:
             frame = self.launch(closing_display, extra=("--ez", "input", "true"))
@@ -601,7 +604,7 @@ class Trial:
             require(len({d["displayId"] for d in displays}) == len(displays), "Duplicate display identity")
             phases = []
             for i, (display, frame) in enumerate(zip(displays, frames)):
-                require(state_code(decode(frame[1])) >> 11 == i + 1, "Display content was crossed")
+                require(state_code(decode(frame)) >> 11 == i + 1, "Display content was crossed")
                 seq = self.begin(display, frame)
                 phases.append(seq)
             frames = [self.tap(display, frame, phase_seq=seq)
@@ -619,7 +622,7 @@ class Trial:
                            for display, frame in zip(displays, frames)]
                 for i, (display, job) in enumerate(zip(displays, futures)):
                     pushed = job.result(timeout=15)
-                    require(state_code(decode(pushed[1])) >> 11 == i + 1
+                    require(state_code(decode(pushed)) >> 11 == i + 1
                             and pushed[0]["displayId"] == display["displayId"],
                             "Concurrent Push crossed display boundaries")
 
@@ -689,10 +692,10 @@ class Trial:
         finally:
             result["pullNs"] = time.monotonic_ns() - start
         md, image = frame
-        decode(image)
+        decode((md, image))
         result.update({key: md[key] for key in ("generation", "observationId",
                       "captureStatus", "widgetCoverage", "drawnWindows")})
-        result["png"] = md["generation"] + "-" + md["observationId"] + ".png"
+        result["image"] = observation.path(Path(), md).name
         require(md["captureStatus"] == "CAPTURED", "Capture failed")
         return frame
 
@@ -720,7 +723,7 @@ class Trial:
                                                 360, 900, 360, 400, 400, phase_seq=seq)
                 require(action["dispatchStatus"] == "INPUT_FINISHED", "Settings swipe not dispatched")
                 frame = self.pull(display, after=action["actionId"])
-                before_image, after_image = decode(first[1]), decode(frame[1])
+                before_image, after_image = decode(first), decode(frame)
                 changed_rows = sum(a != b for a, b in zip(
                     before_image.rows[150:900], after_image.rows[150:900]))
                 print_json(dict(settingsChangedRows=changed_rows))
@@ -743,6 +746,7 @@ def main():
     parser.add_argument("--displays", type=int, choices=(2, 4), default=2)
     parser.add_argument("--trace-processor")
     policy.options(parser)
+    observation.options(parser)
     args = parser.parse_args()
     if args.repeat < 1 or args.cycles < 1 or args.think <= 0:
         parser.error("Repetitions, cycles, and Think must be positive")
@@ -757,8 +761,8 @@ def main():
         if props["ro.debuggable"] != "1":
             raise Blocked("ADB target is a stock user image. Patched userdebug Cuttlefish required")
         help_text = client.run("shell", "cmd", "display", "agentdisplay", "help")
-        if b"protocol=6" not in help_text:
-            raise Blocked("AgentDisplay shell/frame protocol 6 is unavailable on this image")
+        if b"protocol=7" not in help_text:
+            raise Blocked("AgentDisplay shell/frame protocol 7 is unavailable on this image")
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
         prerequisite_error = str(error)
     else:

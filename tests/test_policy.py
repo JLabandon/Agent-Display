@@ -36,7 +36,7 @@ class PolicyTests(unittest.TestCase):
         class Old(Client):
             def run(self, *args):
                 return b"protocol=5"
-        with self.assertRaisesRegex(RuntimeError, "protocol 6"):
+        with self.assertRaisesRegex(RuntimeError, "protocol 7"):
             Old("adb", "serial").create()
 
     def test_replay_eviction_and_isolation(self):

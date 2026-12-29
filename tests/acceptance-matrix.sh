@@ -5,7 +5,7 @@ serial=${1:?Patched test-device serial required}
 out=${2:?New local output directory required}
 processor=${3:?Path to the Perfetto Trace Processor CLI required}
 root=$(cd "$(dirname "$0")/.." && pwd)
-runner=(python3 "$root/tests/acceptance.py" --serial "$serial" --trace-processor "$processor")
+runner=(python3 "$root/tests/acceptance.py" --serial "$serial" --trace-processor "$processor" "${@:4}")
 [[ ! -e "$out" ]] || { echo "Output directory already exists" >&2; exit 1; }
 mkdir -p "$out"
 if ! "${runner[@]}" --cases F01 --out "$out/preflight"; then

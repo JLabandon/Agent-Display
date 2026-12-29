@@ -16,10 +16,11 @@ import uuid
 
 import policy
 
-PNG = b"\x89PNG\r\n\x1a\n"
-PROTOCOL = 6
+import observation
+from observation import PNG, MAX_IMAGE
+
+PROTOCOL = 7
 MAX_META = 64 * 1024
-MAX_PNG = 16 * 1024 * 1024
 COMPONENT = re.compile(r"[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+\Z")
 IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 
@@ -39,25 +40,29 @@ def read_frame(stream):
     if not first:
         return None
     metadata_size, image_size = struct.unpack(">II", first + read_exact(stream, 7))
-    if not 0 < metadata_size <= MAX_META or image_size > MAX_PNG:
+    if not 0 < metadata_size <= MAX_META or image_size > MAX_IMAGE:
         raise ValueError("Invalid AgentDisplay frame size")
     return decode_frame(read_exact(stream, metadata_size), read_exact(stream, image_size))
 
 
 def decode_frame(metadata_bytes, image):
+    received = time.monotonic_ns()
     metadata = json.loads(metadata_bytes)
     if not isinstance(metadata, dict) or metadata.get("protocol") != PROTOCOL:
         raise ValueError("Unsupported AgentDisplay protocol")
     if image:
+        if metadata.get("type") in ("READY", "THINK_READY"):
+            raise ValueError("Unexpected image on control packet")
         if metadata.get("captureStatus") != "CAPTURED":
             raise ValueError("Missing successful capture status")
         if not {"history", "messageWatermark", "historyEvicted", "factSequence"} <= metadata.keys():
-            raise ValueError("Protocol 6 history missing")
-        if len(image) < 24 or not image.startswith(PNG) or image[12:16] != b"IHDR":
-            raise ValueError("Invalid AgentDisplay PNG")
-        if struct.unpack(">II", image[16:24]) != (metadata["width"], metadata["height"]):
-            raise ValueError("PNG and observation dimensions disagree")
-    metadata["hostReceivedNs"] = time.monotonic_ns()
+            raise ValueError("Protocol 7 history missing")
+        observation.check_image(metadata, image)
+    elif metadata.get("captureStatus") == "CAPTURED" or (
+            metadata.get("trigger") in ("PULL", "PUSH") and not metadata.get("captureStatus")):
+        raise ValueError("Missing observation payload")
+    metadata["hostReceivedNs"] = received
+    metadata["hostParsedNs"] = time.monotonic_ns()
     return metadata, image
 
 
@@ -66,7 +71,7 @@ async def read_async_frame(stream):
     if not first:
         return None
     metadata_size, image_size = struct.unpack(">II", first + await stream.readexactly(7))
-    if not 0 < metadata_size <= MAX_META or image_size > MAX_PNG:
+    if not 0 < metadata_size <= MAX_META or image_size > MAX_IMAGE:
         raise ValueError("Invalid AgentDisplay frame size")
     return decode_frame(await stream.readexactly(metadata_size), await stream.readexactly(image_size))
 
@@ -95,7 +100,12 @@ class Client:
             raise RuntimeError(message or "ADB command failed")
         return result.stdout
 
-    def create(self, width=720, height=1280, density=320, suspend=True, control_hz=None):
+    def create(self, width=720, height=1280, density=320, suspend=True, control_hz=None,
+               *, observation_timeout_ms=5000, encoding="png", mode=None):
+        observation.validate(observation_timeout_ms, encoding)
+        if mode is not None and (not suspend or control_hz is not None
+                                 or mode not in ("committed", "produced")):
+            raise ValueError("Draw mode requires suspended AD")
         arguments = ["cmd", "display", "agentdisplay",
                      "create" if control_hz is None else "control",
                      str(width), str(height), str(density), str(int(suspend))]
@@ -103,15 +113,24 @@ class Client:
             arguments.append(str(control_hz))
         help_text = self.run("shell", "cmd", "display", "agentdisplay", "help")
         if f"protocol={PROTOCOL}".encode() not in help_text.split():
-            raise RuntimeError("AgentDisplay protocol 6 required, check the guest image")
+            raise RuntimeError("AgentDisplay protocol 7 required, check the guest image")
         arguments.extend((self.policy.wire, str(self.policy.capacity)))
+        if mode:
+            arguments.append(mode)
+        if observation_timeout_ms != 5000:
+            arguments.extend(("--observation-timeout-ms", str(observation_timeout_ms)))
+        if encoding != "png":
+            arguments.extend(("--encoding", encoding))
         handle = json.loads(self.run("shell", *arguments))
         if (handle.get("protocol") != PROTOCOL or handle.get("rules") != self.policy.wire
+                or handle.get("encoding") != encoding
+                or type(handle.get("observationTimeoutMs")) is not int
+                or handle.get("observationTimeoutMs") != observation_timeout_ms
                 or handle.get("capacity") != self.policy.capacity):
             # Release the newly allocated display even if the patched guest uses an older protocol.
             handle["adbSerial"] = self.serial
             self.release(handle)
-            raise RuntimeError("AgentDisplay protocol 6 policy mismatch")
+            raise RuntimeError("AgentDisplay protocol 7 policy mismatch")
         handle["adbSerial"] = self.serial
         handle["config"] = self.policy.describe()
         return handle
@@ -127,14 +146,20 @@ class Client:
         return (str(uuid.UUID(handle["ownerToken"])) + "\n").encode("ascii")
 
     def command(self, operation, handle, *args):
-        return self.run("shell", *self.arguments(operation, handle, *args), stdin=self.auth(handle))
+        timeout = 15
+        if operation == "pull":
+            if handle.get("protocol") != PROTOCOL:
+                raise ValueError("AgentDisplay protocol 7 handle required")
+            timeout = max(timeout, handle["observationTimeoutMs"] / 1000 + 10)
+        return self.run("shell", *self.arguments(operation, handle, *args),
+                        stdin=self.auth(handle), timeout=timeout)
 
     def control_surface(self, handle, attached):
         return json.loads(self.command("control-surface", handle, int(attached)))
 
     def status(self, handle):
         data = json.loads(self.command("status", handle))
-        self.check_target(data, handle)
+        self.check_target(data, handle, settings=True)
         return data
 
     def release(self, handle):
@@ -152,10 +177,17 @@ class Client:
         return {"displayId": state["displayId"], "component": component, "activityManager": result}
 
     @staticmethod
-    def check_target(metadata, handle):
+    def check_target(metadata, handle, *, settings=False):
         if metadata.get("generation") != handle["generation"] or (
                 "displayId" in metadata and metadata["displayId"] != handle["displayId"]):
             raise ValueError("Cross-display or obsolete response")
+
+        if settings or metadata.get("captureStatus") == "CAPTURED" or metadata.get("type") in ("READY", "THINK_READY"):
+            observation.validate(metadata.get("observationTimeoutMs"), metadata.get("encoding"))
+            if (metadata.get("protocol") != PROTOCOL or handle.get("protocol") != PROTOCOL
+                    or metadata.get("displayId") != handle["displayId"]
+                    or any(metadata[k] != handle[k] for k in ("observationTimeoutMs", "encoding"))):
+                raise ValueError("Protocol 7 session settings mismatch")
 
     def phase_command(self, handle, name, *arguments):
         metadata = json.loads(self.command(name, handle, *arguments))
@@ -176,18 +208,23 @@ class Client:
     def stop(self, handle):
         return self.phase_command(handle, "stop")
 
-    def pull(self, handle, timeout_ms=5000, after=None, *, phase_seq=None):
+    def pull(self, handle, *, after=None, phase_seq=None):
         import io
         if phase_seq is None:
             phase_seq = handle["phaseSeq"]
-        args = [uuid.uuid4().hex, timeout_ms, phase_seq]
+        args = [uuid.uuid4().hex, phase_seq]
         if after:
             args.append(after)
-        stream = io.BytesIO(self.command("pull", handle, *args))
+        sent = time.monotonic_ns()
+        try:
+            stream = io.BytesIO(self.command("pull", handle, *args))
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError("Pull stage=adb limit=host") from exc
         frame = read_frame(stream)
         if frame is None or not frame[1] or stream.read(1):
             raise ValueError("Expected one Pull observation")
         self.check_target(frame[0], handle)
+        frame[0]["hostCommandNs"] = sent
         if (frame[0].get("afterActionId") != after or frame[0].get("requestId") != args[0] or frame[0].get("trigger") != "PULL"
                 or frame[0].get("phaseSeq") != phase_seq or frame[0].get("phase") != "OBSERVE"):
             raise ValueError("Pull request correlation failed")
@@ -211,6 +248,7 @@ class Client:
     def subscribe(self, handle, seconds):
         import shlex
         remote = shlex.join(self.arguments("subscribe", handle, seconds))
+        sent = time.monotonic_ns()
         with tempfile.TemporaryFile() as stderr, subprocess.Popen(
                 self.adb + ["shell", "-T", remote], stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=stderr) as proc:
@@ -219,6 +257,7 @@ class Client:
                 proc.stdin.close()
                 while (frame := read_frame(proc.stdout)) is not None:
                     self.check_target(frame[0], handle)
+                    frame[0]["hostSubscribeNs"] = sent
                     yield frame
                 if proc.wait(timeout=5):
                     stderr.seek(0)
@@ -236,6 +275,7 @@ class Client:
     async def watch(self, handle, seconds):
         import shlex
         remote = shlex.join(self.arguments("subscribe", handle, seconds))
+        sent = time.monotonic_ns()
         with tempfile.TemporaryFile() as stderr:
             proc = await asyncio.create_subprocess_exec(
                 *self.adb, "shell", "-T", remote, stdin=asyncio.subprocess.PIPE,
@@ -246,6 +286,7 @@ class Client:
                 proc.stdin.close()
                 while (frame := await read_async_frame(proc.stdout)) is not None:
                     self.check_target(frame[0], handle)
+                    frame[0]["hostSubscribeNs"] = sent
                     yield frame
                 if await asyncio.wait_for(proc.wait(), 5):
                     stderr.seek(0)
@@ -275,16 +316,18 @@ def print_json(data):
 
 
 def save_frame(frame, directory):
-    metadata, png = frame
-    if png:
+    metadata, payload = frame
+    if payload:
         directory.mkdir(parents=True, exist_ok=True)
         identifier = metadata["observationId"]
         if not IDENTIFIER.fullmatch(identifier) or not IDENTIFIER.fullmatch(metadata["generation"]):
             raise ValueError("Invalid observation ID")
-        path = directory / (metadata["generation"] + "-" + identifier + ".png")
+        started = time.monotonic_ns()
+        path = observation.path(directory, metadata)
         with path.open("xb") as file:
-            file.write(png)
-        metadata = {**metadata, "imagePath": str(path)}
+            file.write(payload)
+        metadata = {**metadata, "imagePath": str(path), "hostSaveStartNs": started,
+                    "hostSaveEndNs": time.monotonic_ns()}
     if "history" in metadata:
         metadata = {**metadata, "history": [
             {**{k: v for k, v in item.items() if k != "text"}, "length": len(item["text"])}
@@ -326,7 +369,7 @@ def main():
     pull.add_argument("--phase-seq", required=True, type=int)
     pull.add_argument("--output", type=Path, required=True)
     pull.add_argument("--after")
-    pull.add_argument("--deadline-ms", type=int, default=5000)
+    observation.options(create)
     act = commands.add_parser("act")
     act.add_argument("x", type=float)
     act.add_argument("y", type=float)
@@ -348,7 +391,7 @@ def main():
     if opts.command == "create":
         handle = client.create(opts.width, opts.height, opts.density,
                                suspend=not opts.always_draw,
-                               control_hz=opts.control_hz)
+                               control_hz=opts.control_hz, **observation.selected(opts))
         try:
             write_handle(opts.handle, handle)
         except Exception:
@@ -367,7 +410,7 @@ def main():
         case "launch":
             print_json(client.launch(handle, opts.component))
         case "pull":
-            print_json(save_frame(client.pull(handle, opts.deadline_ms, opts.after, phase_seq=opts.phase_seq), opts.output))
+            print_json(save_frame(client.pull(handle, after=opts.after, phase_seq=opts.phase_seq), opts.output))
         case "think":
             print_json(client.think(handle, json.loads(opts.observation.read_text()), push=opts.push))
         case "observe":

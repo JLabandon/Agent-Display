@@ -9,6 +9,7 @@ import sys
 from uuid import uuid4
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "runtime"))
+import observation
 from agentdisplay import Client
 from demo import COMPONENT, FIXTURE, launch_ready, run, captured
 
@@ -23,8 +24,8 @@ def expect_failure(operation, expected):
     raise RuntimeError("Operation unexpectedly succeeded")
 
 
-def run_case(client, case, out, think):
-    handle = client.create()
+def run_case(client, case, out, think, options):
+    handle = client.create(**options)
     released = False
     try:
         print(json.dumps({key: value for key, value in handle.items() if key != "ownerToken"}))
@@ -49,14 +50,14 @@ def run_case(client, case, out, think):
                     time.sleep(.15)
         elif case == "ordinary-app":
             client.launch(handle, "com.android.settings/.Settings")
-            metadata, png = client.pull(handle)
+            metadata, payload = client.pull(handle)
             print(json.dumps(metadata))
-            if not png:
+            if not payload:
                 raise RuntimeError("No screenshot from ordinary offline app")
             if metadata["captureStatus"] != "CAPTURED":
                 raise RuntimeError("Ordinary app capture failed")
         elif case == "two-displays":
-            second = client.create()
+            second = client.create(**options)
             try:
                 first_obs = captured(launch_ready(client, handle, ("--es", "scene", "W1")))
                 client.launch(second, FIXTURE + "/.SecondaryWorkload", ("--es", "scene", "W1"))
@@ -89,6 +90,7 @@ def main():
                                                        "ordinary-app", "two-displays"],
                         choices=("loop", "push", "authorization", "secure",
                                  "ordinary-app", "two-displays"))
+    observation.options(parser)
     opts = parser.parse_args()
     client = Client(opts.adb, opts.serial)
     state = client.run("shell", "getprop", "ro.debuggable").strip()
@@ -107,7 +109,7 @@ def main():
             with (out / "events.jsonl").open("w") as log, contextlib.redirect_stdout(log):
                 try:
                     client.run("shell", "am", "force-stop", FIXTURE)
-                    run_case(client, case, out, opts.think)
+                    run_case(client, case, out, opts.think, observation.selected(opts))
                     status = {"status": "PASS"}
                 except (RuntimeError, OSError, EOFError, ValueError, subprocess.TimeoutExpired) as e:
                     failed = True

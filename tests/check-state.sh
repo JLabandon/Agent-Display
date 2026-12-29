@@ -11,6 +11,7 @@ trap 'rm -rf "$out"' EXIT
     "$base/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java" \
     "$base/services/core/java/com/android/server/display/AgentDisplayPhase.java" \
     "$base/services/core/java/com/android/server/display/AgentDisplayDemand.java" \
+    "$base/services/core/java/com/android/server/display/AgentDisplayOptions.java" "$root/tests/OptionsCheck.java" \
     "$root/tests/PhaseCheck.java" \
     "$root/tests/DemandCheck.java" "$root/tests/FactsCheck.java"
 "$jdk/bin/java" -cp "$out" com.android.server.display.PhaseCheck
@@ -18,3 +19,4 @@ trap 'rm -rf "$out"' EXIT
 "$jdk/bin/java" -cp "$out" com.android.server.display.FactsCheck
 "$jdk/bin/javac" -d "$out" "$base/core/java/android/view/AgentDisplayViewPolicy.java" "$root/tests/ViewCheck.java"
 "$jdk/bin/java" -cp "$out" android.view.ViewCheck
+"$jdk/bin/java" -cp "$out" com.android.server.display.OptionsCheck
