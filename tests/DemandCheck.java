@@ -60,7 +60,7 @@ final class DemandCheck {
         }
         final AgentDisplayPhase.Ticket action;
         try {
-            f.backend("wake");
+            f.backend("frame");
             synchronized (f.monitor) {
                 f.demand.check(lease);
             }
@@ -71,7 +71,7 @@ final class DemandCheck {
                 phaseChanged(() -> f.demand.check(lease));
             }
         } finally {
-            f.demand.finish(f.monitor, lease, () -> f.backend("suspend"));
+            f.demand.finish(f.monitor, lease);
         }
         final AgentDisplayDemand.Lease fresh;
         synchronized (f.monitor) {
@@ -79,13 +79,13 @@ final class DemandCheck {
             f.phase.finishAct(action, "act");
             fresh = f.demand.admit("post", f.phase.pull(4, "act"));
         }
-        f.demand.finish(f.monitor, lease, () -> f.backend("stale-cleanup"));
+        f.demand.finish(f.monitor, lease);
         synchronized (f.monitor) {
             require(f.demand.activeId().equals("post"));
             f.demand.check(fresh);
         }
-        f.demand.finish(f.monitor, fresh, () -> f.backend("post-suspend"));
-        require(f.effects.equals(List.of("wake", boundary, "suspend", "post-suspend")));
+        f.demand.finish(f.monitor, fresh);
+        require(f.effects.equals(List.of("frame", boundary)));
     }
 
     private static void observeInvalidation() throws IOException {
@@ -100,9 +100,9 @@ final class DemandCheck {
             f.demand.check(pull);
             require(f.phase.nextPush() == null);
         } finally {
-            f.demand.finish(f.monitor, pull, () -> f.backend("suspend"));
+            f.demand.finish(f.monitor, pull);
         }
-        require(f.demand.activeId() == null && f.effects.equals(List.of("capture", "suspend")));
+        require(f.demand.activeId() == null && f.effects.equals(List.of("capture")));
     }
 
     private static void firstInputAndDisplayIsolation() throws IOException {
@@ -114,7 +114,7 @@ final class DemandCheck {
         require(a.phase.current(action));
         var neighbor = b.demand.admit("neighbor", b.phase.nextPush());
         phaseChanged(() -> a.demand.admit("late", old));
-        b.demand.finish(b.monitor, neighbor, () -> b.backend("suspend"));
+        b.demand.finish(b.monitor, neighbor);
         a.phase.finishAct(action, null);
         require(a.phase.pull(4, null).seq() == 4);
         a.phase.think(4, true);
@@ -122,12 +122,25 @@ final class DemandCheck {
         require(b.phase.nextPush() == null && a.phase.nextPush().seq() == 5);
     }
 
+    private static void closeInFlight() throws IOException {
+        var f = new Fixture(true);
+        var lease = f.demand.admit("closing", f.phase.nextPush());
+        f.phase.stop();
+        try {
+            phaseChanged(() -> f.demand.check(lease));
+        } finally {
+            f.demand.finish(f.monitor, lease);
+        }
+        require(f.demand.activeId() == null);
+    }
+
     public static void main(String[] args) throws IOException {
+        closeInFlight();
         queuedPush();
         runningBackend("SF capture");
         runningBackend("PNG encode");
         observeInvalidation();
         firstInputAndDisplayIsolation();
-        System.out.println("5 demand/backend boundary scenarios passed");
+        System.out.println("6 demand/backend boundary scenarios passed");
     }
 }

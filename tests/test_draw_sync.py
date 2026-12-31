@@ -25,10 +25,10 @@ class DrawSyncTests(unittest.TestCase):
         self.assertIn('controlRate < 0 && suspend, controlRate, !"produced".equals(mode)', source)
         self.assertIn('session.committedMode ? ":frame:" : ":frameProduced:"', source)
         self.assertIn('reply.committedMode = "frame".equals(command[1])', source)
-        callback = source.split("private void registerAgentDrawCallback()", 1)[1].split(
+        callback = source.split("private void registerAgentDrawCallback(AgentDisplayViewState.Reply reply)", 1)[1].split(
             "private boolean performDraw", 1)[0]
-        self.assertIn("if (!requested && !trace) return", callback)
-        self.assertIn("needsMarker(requested,", callback)
+        self.assertNotIn("mAgentPendingFrame", callback)
+        self.assertIn("final boolean bind = reply.committedMode;", callback)
         self.assertLess(callback.index("if (bind)"), callback.index("new Transaction()"))
         self.assertLess(callback.index("getLastAcquiredFrameNum()"),
                         callback.index("queue.mergeWithNextTransaction(marker, frame)"))
@@ -38,7 +38,7 @@ class DrawSyncTests(unittest.TestCase):
 
     def test_rejected_frame_never_registers_a_listener(self):
         source = (PATCHES / "frameworks-base.patch").read_text()
-        callback = source.split("private void registerAgentDrawCallback()", 1)[1].split(
+        callback = source.split("private void registerAgentDrawCallback(AgentDisplayViewState.Reply reply)", 1)[1].split(
             "return produced ->", 1)[0]
         locked = callback.split("synchronized (queue) {", 1)[1].split(
             "\n+                        }", 1)[0]
@@ -63,3 +63,32 @@ class DrawSyncTests(unittest.TestCase):
                       "snap.isSecure", "snap.hasProtectedContent", "snap.externalTexture"):
             self.assertIn(field, selected)
         self.assertNotIn("entry.first", selected)
+
+    def test_stable_policy_and_shared_producer(self):
+        source = (PATCHES / "frameworks-base.patch").read_text()
+        for removed in ("setAgentDisplaySuspended", "setSuspendedLocked", "mAgentFrameRequests",
+                        "mAgentWasSuspended", "wakeRequested", "widgetSnapshotCpu"):
+            self.assertNotIn(removed, source)
+        self.assertIn("private final boolean mSuspended;", source)
+        self.assertEqual(source.count("produce(session, ticket, request, deadline,"), 2)
+        body = source.split("private Delivery produce(", 1)[1].split("private Capture capture(", 1)[0]
+        sequence = ["producer.tryLock(", "demand.admit(", "checkDemand(session, lease)",
+                    "final long renderRequestedNs", "session.suspend ? draw(",
+                    "capture(session, lease", "checkDemand(session, lease)",
+                    "session.demand.finish(session, lease);", "session.producer.unlock();"]
+        for marker in sequence:
+            self.assertIn(marker, body)
+            body = body.split(marker, 1)[1]
+        self.assertIn('.put("renderRequestedNs", renderRequestedNs)', source)
+
+    def test_enrollment_and_window_barrier(self):
+        source = (PATCHES / "frameworks-base.patch").read_text()
+        draw = source.split("private int draw(Session", 1)[1].split("private static String watchWindow", 1)[0]
+        self.assertLess(draw.index('throw new IOException("DRAW_ENROLLMENT_PENDING")'),
+                        draw.index("executeCommand("))
+        self.assertLess(draw.index("executeCommand("), draw.index("Os.poll("))
+        self.assertIn('else if (!"UNSUPPORTED".equals(result))', draw)
+        self.assertIn('throw new IOException("DRAW_" + result)', draw)
+        self.assertIn('if (drawn == 0) throw', draw)
+        self.assertIn('current.epoch != epochs[i]', draw)
+        self.assertIn('reader.close()', draw)

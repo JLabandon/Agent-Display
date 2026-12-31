@@ -1,0 +1,237 @@
+package android.view;
+
+import android.os.SystemClock;
+import android.os.Trace;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.Executor;
+
+class Host {
+    @interface Nullable {}
+    static class SurfaceSyncGroup {}
+    static class WindowManager { static class LayoutParams { static int FLAG_SECURE = 1; } }
+    static class Display {
+        static final int INVALID_DISPLAY = -1, DEFAULT_DISPLAY = 0, STATE_OFF = 1;
+        boolean suspend = true;
+        int getDisplayId() { return 1; }
+        boolean isAgentRenderingSuspended() { return suspend; }
+    }
+    static class ParcelFileDescriptor {
+        String result;
+        static class AutoCloseOutputStream extends ByteArrayOutputStream {
+            final ParcelFileDescriptor fd;
+            AutoCloseOutputStream(ParcelFileDescriptor fd) { this.fd = fd; }
+            public void close() throws IOException {
+                assert fd.result == null;
+                fd.result = toString().trim();
+            }
+        }
+    }
+    static class AgentDisplayViewState {
+        // REPLY
+    }
+    static class HardwareRenderer { interface FrameCommitCallback { void run(boolean produced); } }
+    interface FrameDrawingCallback {
+        void onFrameDraw(long frame);
+        HardwareRenderer.FrameCommitCallback onFrameDraw(int sync, long frame);
+    }
+    static class Transaction implements AutoCloseable {
+        Runnable listener;
+        void addTransactionCommittedListener(Executor executor, Runnable callback) {
+            assert Thread.holdsLock(locked);
+            registrations++;
+            listener = () -> executor.execute(callback);
+        }
+        public void close() {}
+    }
+    static BLASTBufferQueue locked;
+    static int registrations;
+    static class BLASTBufferQueue {
+        long mNativeObject = 1, last;
+        Runnable commit;
+        long getLastAcquiredFrameNum() { assert Thread.holdsLock(this); return last; }
+        void mergeWithNextTransaction(Transaction marker, long frame) {
+            assert Thread.holdsLock(this) && frame > last;
+            commit = marker.listener;
+        }
+        void applyPendingTransactions(long frame) { commit.run(); }
+    }
+    // FIELDS
+    int SYNC_LOST_SURFACE_REWARD_IF_FOUND = 1, SYNC_CONTEXT_IS_STOPPED = 2;
+    int flags, mDisplayState = 2, layouts, callbacks;
+    boolean mAdded = true, mAgentStructureScheduled, mFullRedrawNeeded, mIsDrawing;
+    boolean mReportNextDraw, mHasPendingTransactions, mSyncBuffer, mLastDrawScreenOff;
+    boolean hardware = true, async = true, fail, wms;
+    String mAgentLastStructure, mTag, mLastPerformDrawSkippedReason;
+    Runnable mAgentStructureSnapshot;
+    Display mDisplay = new Display();
+    BLASTBufferQueue mBlastBufferQueue = new BLASTBufferQueue();
+    Host mSurfaceControl = this, mSurface = this, mView = this, mHandler = this;
+    Host mAttachInfo = this, mThreadedRenderer = this, mWindowAttributes = this;
+    Object mSurfaceHolder;
+    Set<Runnable> timers = new HashSet<>();
+    List<Object> mSurfaceChangedCallbacks = new ArrayList<>();
+    FrameDrawingCallback cb;
+    boolean isHardwareEnabled() { return hardware; }
+    boolean isValid() { return true; }
+    boolean isInWMSRequestedSync() { return wms; }
+    int getLayerId() { return 9; }
+    boolean post(Runnable work) { work.run(); return true; }
+    boolean postAtTime(Runnable work, long at) { return timers.add(work); }
+    void removeCallbacks(Runnable work) { timers.remove(work); }
+    Host getLooper() { return this; }
+    boolean isCurrentThread() { return true; }
+    void registerRtFrameCallback(FrameDrawingCallback callback) { cb = callback; callbacks++; }
+    void commitAgentStructure() { layouts++; }
+    void publishAgentStructure() { mAgentExternalProducer = false; mAgentStructureSequence++; }
+    void forceDrawNextFrame() {}
+    void invalidate() {}
+    void scheduleTraversals() {}
+    void logAndTrace(String text) {}
+    void addFrameCommitCallbackIfNeeded() {}
+    void setFrameCallback(Object value) {}
+    boolean draw(boolean full, SurfaceSyncGroup group, boolean sync) {
+        if (fail) throw new IllegalStateException();
+        return async;
+    }
+    // METHODS
+    Host() { send("watch:1"); }
+    ParcelFileDescriptor send(String command) {
+        var fd = new ParcelFileDescriptor();
+        requestAgentViewState("1:" + command, fd);
+        return fd;
+    }
+    ParcelFileDescriptor request() { return send("frame:1:100"); }
+    HardwareRenderer.FrameCommitCallback bind(long frame) {
+        locked = mBlastBufferQueue;
+        return cb.onFrameDraw(0, frame);
+    }
+    void clean() {
+        assert mAgentPendingFrame == null && mAgentActiveFrame == null && timers.isEmpty();
+    }
+    static void regression() {
+        var a = new Host();
+        assert !a.performDraw(null) && a.layouts == 1;
+        var first = a.request();
+        var old = a.mAgentPendingFrame;
+        var timer = a.timers.iterator().next();
+        assert a.performDraw(null) && a.mAgentPendingFrame == null;
+        assert !a.performDraw(null) : "active alone admitted a second draw";
+        assert !a.performDraw(null) && a.layouts == 4 && a.callbacks == 1;
+        var produced = a.bind(3);
+        produced.run(true);
+        assert first.result == null && !a.performDraw(null);
+        assert "FRAME_BUSY".equals(a.request().result);
+        var b = new Host();
+        var other = b.request();
+        assert b.performDraw(null) && !b.performDraw(null);
+        a.mBlastBufferQueue.commit.run();
+        assert "DRAWN".equals(first.result) && other.result == null;
+        a.clean();
+        var second = a.request();
+        old.onComplete.run();
+        timer.run();
+        produced.run(true);
+        a.mBlastBufferQueue.commit.run();
+        assert second.result == null && a.performDraw(null) && !a.performDraw(null);
+        var next = a.bind(4);
+        a.mBlastBufferQueue.commit.run();
+        assert second.result == null;
+        next.run(true);
+        assert "DRAWN".equals(second.result) && a.callbacks == 2;
+        a.clean();
+        var bp = b.bind(3);
+        bp.run(true);
+        b.mBlastBufferQueue.commit.run();
+        assert "DRAWN".equals(other.result);
+        b.clean();
+    }
+    public static void main(String[] args) {
+        for (boolean tracing : new boolean[]{false, true}) {
+            Trace.enabled = tracing;
+            regression();
+            for (int mode = 0; mode < 8; mode++) {
+                var h = new Host();
+                h.mReportNextDraw = mode == 0;
+                h.mSyncBuffer = mode == 1;
+                h.mHasPendingTransactions = mode == 2;
+                h.wms = mode == 3;
+                h.hardware = mode != 4;
+                h.mAgentExternalProducer = mode == 5;
+                h.mDisplay.suspend = mode != 6;
+                var group = mode == 7 ? new SurfaceSyncGroup() : null;
+                assert h.performDraw(group) && h.callbacks == 0;
+                if (mode == 4 || mode == 5 || mode == 6) {
+                    assert "UNSUPPORTED".equals(h.request().result);
+                } else {
+                    var fd = h.request();
+                    assert h.performDraw(group) && h.callbacks == 1;
+                    h.bind(3).run(true);
+                    h.mBlastBufferQueue.commit.run();
+                    assert "DRAWN".equals(fd.result);
+                }
+                h.clean();
+            }
+            for (boolean consumed : new boolean[]{false, true}) {
+                for (String event : List.of("timeout", "destroy", "epoch", "unwatch")) {
+                    var h = new Host();
+                    var fd = h.request();
+                    if (consumed) assert h.performDraw(null);
+                    switch (event) {
+                        case "timeout" -> h.timers.iterator().next().run();
+                        case "destroy" -> h.cancelAgentFrame("WINDOW_GONE");
+                        case "epoch" -> h.send("watch:2");
+                        case "unwatch" -> h.send("unwatch:1");
+                    }
+                    assert fd.result != null && !"DRAWN".equals(fd.result);
+                    h.clean();
+                    if (consumed) assert h.bind(3) == null;
+                    h.send("watch:3");
+                    var fresh = h.send("frame:3:100");
+                    assert h.performDraw(null) && !h.performDraw(null);
+                    h.bind(4).run(true);
+                    h.mBlastBufferQueue.commit.run();
+                    assert "DRAWN".equals(fresh.result);
+                    h.clean();
+                }
+            }
+            for (String event : List.of("late","zero","gone","expired","legacy","noBuffer",
+                    "changed","invalid","noDraw","exception","staleEpoch")) {
+                var h = new Host();
+                var fd = event.equals("legacy") ? h.send("frameProduced:1:100") : h.request();
+                h.async = !event.equals("noDraw");
+                h.fail = event.equals("exception");
+                if (event.equals("staleEpoch")) h.mAgentStructureEpoch++;
+                if (event.equals("invalid")) SystemClock.now = 100;
+                try { h.performDraw(null); } catch (IllegalStateException e) { assert h.fail; }
+                if (h.cb != null && fd.result == null) {
+                    registrations = 0;
+                    if (event.equals("late")) h.mBlastBufferQueue.last = 3;
+                    if (event.equals("gone")) h.mBlastBufferQueue.mNativeObject = 0;
+                    if (event.equals("expired")) SystemClock.now = 100;
+                    var cb = h.bind(event.equals("zero") ? 0 : 3);
+                    if (event.equals("legacy")) cb.run(true);
+                    else if (event.equals("noBuffer")) cb.run(false);
+                    else if (event.equals("changed")) {
+                        h.mAgentProducerSerial++;
+                        cb.run(true);
+                    } else assert cb == null;
+                    assert registrations == (event.equals("noBuffer") || event.equals("changed") ? 1 : 0);
+                }
+                SystemClock.now = 0;
+                String expected = switch(event) {
+                    case "legacy" -> "DRAWN";
+                    case "noBuffer", "noDraw" -> "NO_BUFFER";
+                    case "expired", "invalid" -> "TIMEOUT";
+                    case "changed" -> "PRODUCER_CHANGED";
+                    case "staleEpoch" -> "WINDOW_GONE";
+                    default -> "NO_SURFACE";
+                };
+                assert expected.equals(fd.result) : event + " " + fd.result;
+                h.clean();
+            }
+            System.out.println("ViewRoot request, draw, callback and Reply passed, trace=" + tracing);
+        }
+    }
+}

@@ -12,13 +12,15 @@ class F05TraceTests(unittest.TestCase):
         framework = (root / "patches/frameworks-base.patch").read_text()
         native = (root / "patches/frameworks-native.patch").read_text()
         config = (root / "configs/agentdisplay-perfetto.pbtxt").read_text()
-        callback = framework.split("+    private void registerAgentDrawCallback()", 1)[1]
+        callback = framework.split("+    private void registerAgentDrawCallback(AgentDisplayViewState.Reply reply)", 1)[1]
         callback, draw = callback.split("private boolean performDraw(", 1)
         self.assertIn("registerRtFrameCallback(new FrameDrawingCallback()", callback)
         self.assertIn("return produced ->", callback)
         self.assertIn("if (trace && produced)", callback)
-        self.assertIn(f'"{BUFFER} d=" + display', callback)
-        self.assertIn("registerAgentDrawCallback();", draw)
+        self.assertIn('traceFrame("bufferProduced", frame)', callback)
+        self.assertNotIn("Display.DEFAULT_DISPLAY", callback)
+        self.assertNotIn("idleDrawSkipped", framework)
+        self.assertIn("registerAgentDrawCallback(request);", draw)
         self.assertIn(f'{REGULAR} d=', native)
         self.assertIn("state.layerFilter.layerStack.id", native)
         self.assertIn(f'{CAPTURE} d=', framework)
@@ -53,3 +55,20 @@ class F05TraceTests(unittest.TestCase):
         with patch("f05_trace.query", side_effect=[bounds, []]):
             with self.assertRaisesRegex(RuntimeError, "outside trace bounds"):
                 count_trace("tp", "trace", 6, [("idle", 105, 160)])
+
+    def test_sf_frame_counts_require_unique_layer_and_positive_evidence(self):
+        from f05_trace import fixture_layer
+        layer = '  Layer [7] app/app.View#7'
+        self.assertEqual(fixture_layer(layer, 'app/.View'), '7')
+        with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+            fixture_layer(layer + '\n' + layer.replace('7', '8'), 'app/.View')
+        bounds = [dict(start_ts=1, end_ts=100)]
+        phases = [('idle', 5, 15), ('observation', 20, 60)]
+        with patch("f05_trace.query", side_effect=[bounds, [], [], []]):
+            with self.assertRaisesRegex(RuntimeError, "coverage"):
+                count_trace("tp", "trace", 6, phases, '7')
+        rows = [dict(ts='24', layer_id='7', frame='6', buffer='3', cached='0')] * 2
+        with patch("f05_trace.query", side_effect=[bounds, [], [], rows]):
+            counts = count_trace("tp", "trace", 6, phases, '7')['counts']
+            self.assertEqual(counts['idle'][BUFFER], 0)
+            self.assertEqual(counts['observation'][BUFFER], 1)

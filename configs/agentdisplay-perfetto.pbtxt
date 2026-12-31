@@ -21,3 +21,4 @@ data_sources {
     process_stats_config { scan_all_processes_on_start: true }
   }
 }
+data_sources { config { name: "android.surfaceflinger.transactions" } }

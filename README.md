@@ -79,11 +79,11 @@ adb -s "$DEVICE_SERIAL" shell cmd display agentdisplay help
 
 Use a matching host and guest. The client checks the shell version before allocating a display. Protocol 5 is reproducible at commit `96532d4979709257131178f488fdec765c65c662`. Use an isolated userdebug guest. Shell UID, owner token on stdin, current user, generation and display routing remain enforced. Secure and protected captures are denied.
 
-* OBSERVE issues one Pull with a 5000 ms default device budget. For suspended View roots, the service sends wake requests before collecting individual replies under a shared deadline. A positive HWUI frame callback indicates buffer production. The screenshot fence covers the returned buffer. Neither establishes which application frame SurfaceFlinger sampled. Check `captureStatus`, `drawnWindows`, `widgetCoverage`, and the fixture pixels separately.
+* OBSERVE issues one Pull with a 5000 ms default device budget. For suspended View roots, the service sends one frame request per window before collecting individual replies under a shared deadline. A positive HWUI frame callback indicates buffer production. The screenshot fence covers the returned buffer. Neither establishes which application frame SurfaceFlinger sampled. Check `captureStatus`, `drawnWindows`, `widgetCoverage`, and the fixture pixels separately.
 * THINK consumes the latest Pull. The selective policy requests a full Push for blocked, lost or moved center-point receivers. A dirty bit survives the Pull-to-THINK gap and coalesces updates during capture. A superseded Push is discarded before writing. The subscriber has an overall deadline. The Pull-only preset disables proactive images. Both presets retain short non-editable live-region feedback in a bounded tail. Replacement plans can read the same feedback. Only the winning plan advances the message cursor when the Runtime commits input. Added controls appear on a later image only if still present.
 * ACT commits at the Runtime's final serial plan check. Updates already processed invalidate late plans. Changes unknown to the Runtime can still race dispatch. Android receives one display-targeted input sequence, followed by an immediate explicit Pull. Failed or ambiguous input is never retried. INPUT_FINISHED describes dispatch only. Use the fixture log and the independent state marker to assess the target and image.
 
-The application publishes a bounded native View snapshot on enrollment, layout, relevant widget mutation or live-region notification. Pixel-only invalidation is outside this monitor. External producers and complex hierarchies may have partial coverage. Window epochs reject obsolete callbacks. Dumpsys ViewRoot counters and Perfetto widgetSnapshot markers measure traversal activity.
+The application publishes a bounded native View snapshot on enrollment, layout, relevant widget mutation or live-region notification. Pixel-only invalidation is outside this monitor. External producers and complex hierarchies may have partial coverage. Window epochs reject obsolete callbacks. Use enrollment status and the fixture event log to check structural updates.
 
 ## Local verification
 
@@ -93,6 +93,7 @@ Use JDK 17+, SDK platform 36 and build-tools 36.0.0. Supply clean pinned checkou
 python3 -m unittest discover -s tests -p 'test_*.py'
 bash tests/check-patches.sh "$BASE" "$NATIVE"
 bash tests/check-state.sh "$PATCHED_BASE"
+python3 tests/check_view.py "$PATCHED_BASE"
 bash fixtures/hwui/build.sh
 git diff --check
 ```
@@ -111,7 +112,11 @@ python3 tests/acceptance.py --serial "$DEVICE_SERIAL" --cases F01 F03 F08 F11 F1
 bash tests/acceptance-matrix.sh "$DEVICE_SERIAL" build/out/matrix "$TRACE_PROCESSOR"
 ```
 
-F05 counts capture requests separately from real HWUI buffers and regular output. The VD controls run on the patched guest. Preserve an independent stock build for later comparisons. Host test results do not establish device correctness or performance.
+F05 and F12 identify a unique fixture layer before and after tracing. They count
+distinct buffer frames received by SurfaceFlinger from that layer. Missing
+transaction data or ambiguous layers invalidate the measurement. The legacy
+BUFFER key in these metrics now uses the frameSource recorded in the result.
+F05 records capture requests and regular output separately. The VD controls run on the patched guest. Preserve an independent stock build for later comparisons. Host test results do not establish device correctness or performance.
 
 ## Session observation options
 
@@ -165,14 +170,25 @@ without retry. Each tap or move scores only the first resulting image.
 
 ## On-demand draw synchronization (protocol 7)
 
-For a suspended AgentDisplay, Pull and selective Push share the same wake path.
+The suspended policy remains fixed while the display is ON. Initial Pull,
+subsequent Pull and selective Push use the same producer. Each supported
+ViewRoot consumes its pending request in performDraw before registering
+the RenderThread callback. The active reply can block another request but
+cannot authorize another ordinary draw. Structural updates still run.
+Registration races fail with DRAW_ENROLLMENT_PENDING. Unsupported helpers
+can coexist with supported roots. An entirely unsupported set fails with
+DRAW_UNSUPPORTED. Required Android sync draws, work already in flight,
+RenderThread animations and external producers can add physical buffers.
+DEMAND_ACTIVE describes the producer lease. renderRequestedNs marks preparation
+before window enumeration, ahead of any per-window frame command.
+
 The default window reply requires both HWUI buffer production and a commit
 notification merged into the requested BLAST frame before swap. Either callback
 can arrive first. The reply and deadline belong to that request. A missing
 buffer, expired request or replaced producer cannot yield a successful reply.
 The service still uses one shared deadline across windows. This does not
 guarantee that an application has handled an asynchronous action or painted
-the expected pixels. VD and always-drawing displays have no such wake request.
+the expected pixels. VD and always-drawing displays receive no such frame requests.
 
 On userdebug, suspended `create W H DPI 1 rules capacity` accepts an
 optional `committed` (default) or `produced` (legacy comparison) argument.
@@ -194,6 +210,26 @@ done
 Omit `--mode` to test the default. Use `--display VD` or `--display AD-ALWAYS`
 without a mode for control captures. Compare the first image with the fixture
 events. Count extra W2 buffers between production and the reply separately.
+
+### Audit a single session outside the framework
+
+Record view, wm and android.surfaceflinger.transactions using the repository
+Perfetto configuration. Supply a requests CSV with id (session), display,
+request (wire requestId) and hash (signed Java String hashCode of requestId).
+
+```sh
+python3 tests/window_trace.py requests.csv N033 session.perfetto-trace --processor "$TRACE_PROCESSOR"
+```
+
+The source can also be a directory containing signals.csv (ts and name),
+tx.csv (ts, layer_id, frame, buffer and cached), bounds.csv and health.csv.
+Each JSON line describes a request and window. Times are trace nanoseconds.
+demand is the UI handoff, bound the merged marker, committed the transaction
+callback, produced the buffer receipt and drawn the dual confirmation.
+capture and listener delimit the screenshot request. sfFrames counts distinct
+layer/frame identities with consistent buffer IDs from budget entry through
+write completion, including unrelated or in-flight buffers on that layer.
+Missing or conflicting evidence gives unknown. Verify pixels independently.
 
 ### Inspect the captured input (debug builds only)
 

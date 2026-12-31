@@ -29,11 +29,7 @@ public class ViewCheck {
         if (first.signal(false, true, true) != null || second.signal(true, false, true) != null
                 || !first.finish() || first.signal(true, false, true) != null
                 || !"DRAWN".equals(second.signal(false, true, true))) throw new AssertionError();
-        for (int i = 0; i < 4; i++) {
-            if (AgentDisplayViewPolicy.needsMarker((i & 1) != 0, (i & 2) != 0)
-                    != (i == 3)) throw new AssertionError();
-        }
-        System.out.println("Frame signal ordering, failures, isolation and marker gating passed");
+        System.out.println("Frame signal ordering, failures, and isolation passed");
         for (int mask = 0; mask < 32; mask++) {
             boolean actual = AgentDisplayViewPolicy.retain((mask & 1) != 0, (mask & 2) != 0,
                     (mask & 4) != 0, (mask & 8) != 0, (mask & 16) != 0);

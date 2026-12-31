@@ -19,7 +19,7 @@ import observation
 from agentdisplay import Client, print_json, save_frame
 from demo import COMPONENT, FIXTURE, fixture_events, run
 from fixture_pixels import decode, state_code, target_center
-from f05_trace import BUFFER, CAPTURE, REGULAR, SKIP, count_trace
+from f05_trace import BUFFER, CAPTURE, REGULAR, SKIP, count_trace, fixture_layer
 
 COMPONENTS = [COMPONENT, FIXTURE + "/.SecondaryWorkload",
               FIXTURE + "/.SecondaryWorkload$Third", FIXTURE + "/.SecondaryWorkload$Fourth"]
@@ -318,6 +318,10 @@ class Trial:
                             f"{mode} did not maintain its active subscription")
                 self.tap(display, final)
 
+    def fixture_layer(self, component):
+        return fixture_layer(self.client.run("shell", "dumpsys", "SurfaceFlinger").decode(),
+                             component)
+
     def f05(self):
         if not self.options.trace_processor:
             raise Blocked("Perfetto Trace Processor path required for actual buffer counts")
@@ -326,6 +330,7 @@ class Trial:
                                        ("suspended", True, None)):
             with self.display(suspend=suspend, control_hz=control) as display:
                 self.launch(display, scene="W2")
+                layer = self.fixture_layer(COMPONENT)
                 path = self.out / f"{mode}.perfetto-trace"
                 env = dict(os.environ, ADB=self.options.adb)
                 duration = 12000 + self.options.cycles * (int(1000 * self.options.think) + 6000)
@@ -359,7 +364,9 @@ class Trial:
                         trace.wait(timeout=5)
                     (self.out / f"{mode}-phases.json").write_text(json.dumps(
                         dict(phases=phases, attempts=self.options.cycles, completed=completed)) + "\n")
-                metrics = count_trace(self.options.trace_processor, path, display["displayId"], phases)
+                require(layer == self.fixture_layer(COMPONENT), "Fixture layer changed")
+                metrics = count_trace(self.options.trace_processor, path, display["displayId"],
+                                      phases, layer)
                 totals = metrics["counts"]
                 events = self.events(display)
                 beats = sum(any(kind == "idle" and start <= e["guestNs"] < stop
@@ -562,6 +569,8 @@ class Trial:
                             COMPONENTS[2], "--es", "scene", "W2", "--es", "fixture_run", physical_run)
             control_frame = self.launch(control, scene="W2", component=COMPONENTS[1], slot=2)
             frame = self.launch(target, slot=1)
+            layers = {0: self.fixture_layer(COMPONENTS[2]),
+                      control["displayId"]: self.fixture_layer(COMPONENTS[1])}
             path = self.out / "ordinary-displays.perfetto-trace"
             env = dict(os.environ, ADB=self.options.adb)
             trace = subprocess.Popen(["bash", str(ROOT / "tests/trace.sh"),
@@ -587,10 +596,12 @@ class Trial:
                     trace.terminate()
                     trace.wait(timeout=5)
             for logical_id in (0, control["displayId"]):
-                metrics = count_trace(self.options.trace_processor, path, logical_id, window)
+                layer = self.fixture_layer(COMPONENTS[2 if logical_id == 0 else 1])
+                require(layer == layers[logical_id], "Fixture layer changed")
+                metrics = count_trace(self.options.trace_processor, path, logical_id, window, layer)
                 print_json(dict(display=logical_id, metrics=metrics))
                 require(metrics["counts"]["observation"][BUFFER] > 0,
-                        f"No actual HWUI buffer record for display {logical_id}")
+                        f"No SF buffer transaction for display {logical_id}")
             app_uid = self.client.run("shell", "run-as", FIXTURE, "id", "-u").decode().strip()
             require(app_uid.isdecimal() and app_uid != "2000", "Ordinary app UID unavailable")
             reject(lambda: self.client.run("shell", "run-as", FIXTURE, "cmd", "display",
