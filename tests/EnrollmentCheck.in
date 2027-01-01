@@ -1,0 +1,277 @@
+package com.android.server.display;
+
+import com.android.server.display.AgentDisplayFacts.*;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
+
+class EnrollmentCheck {
+    static final int MAX_WINDOWS = 16;
+    static class Session {
+        final AgentDisplayPhase phase = new AgentDisplayPhase();
+        final AgentDisplayDemand demand = new AgentDisplayDemand(phase);
+        final AgentDisplayFacts facts = new AgentDisplayFacts("0222110", 2);
+        final ReentrantLock producer = new ReentrantLock();
+        final Map<IBinder, AgentDisplayWindowEpoch> widgets = new HashMap<>();
+        List<AgentWindow> windows = List.of();
+        long sourceCallbacks, widgetCallbacks, lastSourceNs;
+        boolean sourceOverflow, closed, committedMode = true;
+        int logicalId = 1, observationTimeoutMs = 15000;
+    }
+    final Session s = new Session();
+    final Map<Integer, Session> mTracked = Map.of(1, s);
+    final AtomicLong mNextWindowEpoch = new AtomicLong();
+    final Executor mEnroll = work -> {}; // Hold all watch work until the test injects it.
+    record Enrollment(AgentWindow window, AgentDisplayWindowEpoch source) {}
+    record Payload(String digest, Map<Integer, Target> targets, Map<Integer, String> messages) {}
+    record AgentWindow(IBinder client, boolean secure) {}
+    final AgentWindow a = new AgentWindow(new IBinder(), false);
+    final AgentWindow b = new AgentWindow(new IBinder(), false);
+    static IBinder windowKey(AgentWindow w) { return w.client(); }
+    static boolean permittedWindow(Session s, AgentWindow w) { return !w.secure(); }
+    static List<Layer> layers(Session s) { return List.of(); }
+    static Payload decodeWidget(String digest) { return new Payload(digest, Map.of(), Map.of()); }
+    static void publishFacts(Session s, EnumSet<Kind> kinds) { assert kinds.isEmpty(); }
+    static void sourceOverflow(Session s) { throw new AssertionError("overflow"); }
+    void updateEnrollment(Session s, List<Enrollment> added, List<Enrollment> removed) {}
+    static class Trace {
+        static int TRACE_TAG_WINDOW_MANAGER;
+        static boolean isTagEnabled(int tag) { return false; }
+        static void instant(int tag, String text) {}
+    }
+    static final BlockingQueue<String> events = new LinkedBlockingQueue<>();
+    static class SystemClock {
+        static volatile long now;
+        static long elapsedRealtimeNanos() { return now * 1000000; }
+        static long uptimeMillis() {
+            // Only a wait-budget check occurs while holding the session monitor.
+            if (Thread.holdsLock(current)) events.add("check");
+            return now;
+        }
+    }
+    static Session current;
+    static class IBinder {
+        int sent;
+        String response = "ENROLLMENT_PENDING";
+        CompletableFuture<String> confirmation;
+        void executeCommand(String command, String args, ParcelFileDescriptor pipe) {
+            assert !Thread.holdsLock(current);
+            assert args.equals("1:frame:" + current.widgets.get(this).epoch + ":15000");
+            sent++;
+            pipe.reader.result = response;
+            pipe.reader.confirmation = confirmation;
+        }
+    }
+    static class ParcelFileDescriptor implements Closeable {
+        static int opened, live;
+        String result;
+        CompletableFuture<String> confirmation;
+        ParcelFileDescriptor reader;
+        static ParcelFileDescriptor[] createPipe() {
+            assert !Thread.holdsLock(current);
+            opened++;
+            live += 2;
+            var writer = new ParcelFileDescriptor();
+            writer.reader = new ParcelFileDescriptor();
+            return new ParcelFileDescriptor[]{writer.reader, writer};
+        }
+        ParcelFileDescriptor getFileDescriptor() { return this; }
+        public void close() throws IOException { live--; }
+    }
+    static class StructPollfd { ParcelFileDescriptor fd; short events; }
+    static class OsConstants { static int POLLIN = 1, POLLHUP = 2; }
+    static class Os {
+        static int poll(StructPollfd[] p, int ms) {
+            assert !Thread.holdsLock(current);
+            var fd = p[0].fd;
+            if (fd.confirmation != null) {
+                events.add("poll");
+                fd.result = fd.confirmation.join();
+            }
+            return 1;
+        }
+        static int read(ParcelFileDescriptor fd, byte[] data, int offset, int length) {
+            byte[] result = fd.result.getBytes(StandardCharsets.US_ASCII);
+            System.arraycopy(result, 0, data, offset, result.length);
+            return result.length;
+        }
+    }
+    // SERVICE
+
+    EnrollmentCheck() {
+        current = s;
+        SystemClock.now = 0;
+        events.clear();
+        ParcelFileDescriptor.opened = 0;
+        s.phase.subscribe();
+    }
+    void windows(AgentWindow... targets) { updateWindows(s, List.of(targets), 1, false); }
+    void callback(AgentWindow window, String digest) {
+        synchronized (s) {
+            var source = s.widgets.get(window.client());
+            window.client().response = digest.equals("UNSUPPORTED") ? digest : "DRAWN";
+            widget(1, window.client(), source.epoch, 1, digest, 2);
+        }
+    }
+    void push() {
+        if (s.phase.seq() == 1) s.phase.think(1, true);
+        s.phase.invalidate();
+        assert s.phase.pending();
+    }
+    Thread worker;
+    String result;
+    void start(AgentWindow... snapshot) {
+        var targets = List.of(snapshot);
+        worker = new Thread(() -> {
+            var budget = new Budget(s, "test", 0, Long.MAX_VALUE);
+            s.producer.lock();
+            AgentDisplayDemand.Lease lease = null;
+            try {
+                synchronized (s) {
+                    var ticket = s.phase.pending() ? s.phase.nextPush()
+                            : s.phase.pull(s.phase.seq(), s.phase.afterAction());
+                    s.phase.capturing(ticket);
+                    lease = s.demand.admit("test", ticket);
+                }
+                result = "drawn=" + draw(DRAW_ARGS);
+            } catch (Exception e) {
+                result = Thread.currentThread().isInterrupted() ? "interrupted" : e.getMessage();
+            } finally {
+                if (lease != null) s.demand.finish(s, lease);
+                s.producer.unlock();
+                events.add("done");
+            }
+        });
+        worker.setDaemon(true);
+        worker.start();
+    }
+    void waiting() throws Exception {
+        String event = events.poll(5, TimeUnit.SECONDS);
+        synchronized (s) {
+            assert "check".equals(event) && a.client().sent + b.client().sent == 0
+                    && ParcelFileDescriptor.opened == 0 :
+                    "before first callback: sent=" + (a.client().sent + b.client().sent)
+                    + ", pipes=" + ParcelFileDescriptor.opened + ", result=" + result;
+        }
+    }
+    void finish(String expected) throws Exception {
+        worker.join(5000);
+        assert !worker.isAlive() : "lost wakeup";
+        assert expected.equals(result) : expected + " got " + result;
+        assert !s.producer.isLocked() && s.demand.activeId() == null && ParcelFileDescriptor.live == 0;
+        events.clear();
+    }
+    static void dialog() throws Exception {
+        var h = new EnrollmentCheck();
+        h.windows(h.a);
+        h.push();
+        h.start(h.a);
+        h.waiting();
+        synchronized (h.s) {
+            watchResult(h.s, new Enrollment(h.a, h.s.widgets.get(h.a.client())), "REPLIED");
+            h.s.notifyAll();
+        }
+        h.waiting();
+        // Delay the pipe reply until the actual View policy accepts both signals.
+        var confirmation = new CompletableFuture<String>();
+        h.a.client().confirmation = confirmation;
+        h.callback(h.a, "UNKNOWN");
+        assert "poll".equals(events.poll(5, TimeUnit.SECONDS));
+        var reply = new Completion();
+        assert reply.signal(false, true, true) == null;
+        assert h.worker.isAlive() && h.a.client().sent == 1 && !confirmation.isDone();
+        String value = reply.signal(true, false, true);
+        assert "DRAWN".equals(value) && reply.finish();
+        confirmation.complete(value);
+        h.finish("drawn=1");
+        h.a.client().confirmation = null;
+        assert h.a.client().sent == 1 && !supported(h.s) && h.s.phase.connected();
+        h.push();
+        h.start(h.a);
+        h.finish("drawn=1");
+        assert h.a.client().sent == 2;
+        System.out.println("PASS pending Push, pipe first, no facts, UNKNOWN, next Push");
+    }
+    public static void main(String[] args) throws Exception {
+        dialog();
+        var h = new EnrollmentCheck();
+        h.windows(h.a);
+        h.callback(h.a, "WIDGET:" + "a".repeat(64));
+        h.start(h.a);
+        h.finish("drawn=1");
+        assert supported(h.s) && h.a.client().sent == 1;
+        System.out.println("PASS callback before pipe and initial Pull");
+        h = new EnrollmentCheck();
+        h.windows(h.a);
+        h.callback(h.a, "UNKNOWN");
+        h.push();
+        h.start(h.a, h.b);
+        h.waiting();
+        h.windows(h.a, h.b);
+        h.waiting();
+        h.callback(h.b, "UNSUPPORTED");
+        h.finish("drawn=1");
+        assert h.a.client().sent == 1 && h.b.client().sent == 1;
+        h.push();
+        h.start(h.b);
+        h.finish("DRAW_UNSUPPORTED");
+        System.out.println("PASS WMS first, two-window barrier and partial coverage");
+        h = new EnrollmentCheck();
+        h.windows(h.a);
+        h.callback(h.a, "UNKNOWN");
+        h.a.client().response = "ENROLLMENT_PENDING";
+        h.start(h.a);
+        h.finish("DRAW_ENROLLMENT_PENDING");
+        assert h.a.client().sent == 1;
+        System.out.println("PASS explicit post-send failure without retry");
+        for (String event : List.of("remove", "replace", "secure", "act", "stop", "close",
+                "interrupt", "budget")) {
+            h = new EnrollmentCheck();
+            h.windows(h.a, h.b);
+            h.callback(h.b, "UNKNOWN");
+            h.push();
+            h.start(h.a, h.b);
+            h.waiting();
+            String expected = "DRAW_WINDOW_GONE";
+            synchronized (h.s) {
+                var s = h.s;
+                switch (event) {
+                    case "remove" -> h.windows(h.a);
+                    case "replace" -> { h.windows(h.a); h.windows(h.a, h.b); }
+                    case "secure" -> h.windows(h.a, new AgentWindow(h.b.client(), true));
+                    case "act" -> {
+                        var ticket = s.phase.admitAct(2);
+                        s.notifyAll();
+                        s.phase.finishAct(ticket, "tap");
+                        expected = "PHASE_CHANGED";
+                    }
+                    case "stop" -> { s.phase.stop(); s.notifyAll(); expected = "PHASE_CHANGED"; }
+                    case "close" -> { s.closed = true; s.notifyAll(); expected = "DISPLAY_CLOSED"; }
+                    case "interrupt" -> { h.worker.interrupt(); expected = "interrupted"; }
+                    case "budget" -> {
+                        h.widget(1, h.a.client(), 999, 1, "UNKNOWN", 3);
+                        h.widget(1, h.b.client(), 2, 1, "UNKNOWN", 3);
+                        SystemClock.now = 9000;
+                        s.notifyAll();
+                        expected = "DEADLINE_EXCEEDED stage=enrollment limit=observation";
+                    }
+                }
+            }
+            if (event.equals("budget")) {
+                h.waiting();
+                synchronized (h.s) { SystemClock.now = 15000; h.s.notifyAll(); }
+            }
+            h.finish(expected);
+            assert ParcelFileDescriptor.opened == 0;
+            if (event.equals("act")) {
+                h.callback(h.a, "UNKNOWN");
+                h.start(h.a, h.b);
+                h.finish("drawn=2");
+            }
+            System.out.println("PASS " + event);
+        }
+    }
+}

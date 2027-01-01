@@ -94,6 +94,7 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 bash tests/check-patches.sh "$BASE" "$NATIVE"
 bash tests/check-state.sh "$PATCHED_BASE"
 python3 tests/check_view.py "$PATCHED_BASE"
+python3 tests/check_enrollment.py "$PATCHED_BASE"
 bash fixtures/hwui/build.sh
 git diff --check
 ```
@@ -175,8 +176,13 @@ subsequent Pull and selective Push use the same producer. Each supported
 ViewRoot consumes its pending request in performDraw before registering
 the RenderThread callback. The active reply can block another request but
 cannot authorize another ordinary draw. Structural updates still run.
-Registration races fail with DRAW_ENROLLMENT_PENDING. Unsupported helpers
-can coexist with supported roots. An entirely unsupported set fails with
+Before sending any frame command, the producer waits for each target's
+first ordered structure callback under the shared observation deadline.
+The watch pipe can arrive in either order. UNKNOWN structure still proves
+registration. ACT, closure or replacement of a bound window cancels the wait.
+A post-send DRAW_ENROLLMENT_PENDING remains an explicit failure.
+Unsupported helpers can coexist with supported roots.
+An entirely unsupported set fails with
 DRAW_UNSUPPORTED. Required Android sync draws, work already in flight,
 RenderThread animations and external producers can add physical buffers.
 DEMAND_ACTIVE describes the producer lease. renderRequestedNs marks preparation

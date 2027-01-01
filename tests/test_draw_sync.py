@@ -84,11 +84,39 @@ class DrawSyncTests(unittest.TestCase):
     def test_enrollment_and_window_barrier(self):
         source = (PATCHES / "frameworks-base.patch").read_text()
         draw = source.split("private int draw(Session", 1)[1].split("private static String watchWindow", 1)[0]
-        self.assertLess(draw.index('throw new IOException("DRAW_ENROLLMENT_PENDING")'),
-                        draw.index("executeCommand("))
+        self.assertIn("session.suspend ? draw(session, windows, deadline, lease) : 0", source)
+        self.assertLess(draw.index("awaitEnrollment(session, windows, deadline, lease)"),
+                        draw.index("ParcelFileDescriptor.createPipe()"))
+        self.assertLess(draw.index('deadline.left("sendWindow")'), draw.index("executeCommand("))
         self.assertLess(draw.index("executeCommand("), draw.index("Os.poll("))
         self.assertIn('else if (!"UNSUPPORTED".equals(result))', draw)
         self.assertIn('throw new IOException("DRAW_" + result)', draw)
         self.assertIn('if (drawn == 0) throw', draw)
         self.assertIn('current.epoch != epochs[i]', draw)
         self.assertIn('reader.close()', draw)
+
+    def test_enrollment_wait_rechecks_identity_and_budget(self):
+        source = (PATCHES / "frameworks-base.patch").read_text()
+        gate = source.split("private static long[] awaitEnrollment(", 1)[1].split(
+            "private int draw(", 1)[0]
+        steps = ["synchronized (session)", "while (true)", "checkDemand(session, lease)",
+                 "epochs[i] != source.epoch", "source.hasFirstCallback()", "if (ready)",
+                 'session.wait(deadline.left("enrollment"))', "Thread.currentThread().interrupt()"]
+        self.assertEqual([gate.index(step) for step in steps], sorted(gate.index(step) for step in steps))
+        for token in [".pipe", ".stamp()", "supported(", "executeCommand(", "Thread.sleep("]:
+            self.assertNotIn(token, gate)
+        self.assertIn("return !mRetired && mSequence > 0;", source)
+
+    def test_enrollment_notifications(self):
+        source = (PATCHES / "frameworks-base.patch").read_text()
+        update = source.split("private void updateWindows(", 1)[1].split(
+            "private static void sourceOverflow", 1)[0]
+        self.assertLess(update.index("session.windows = windows"), update.index("session.notifyAll()"))
+        self.assertLess(update.index("publishFacts("), update.index("mEnroll.execute("))
+        widget = source.split("public void widget(", 1)[1].split("private static ThreadPoolExecutor", 1)[0]
+        self.assertLess(widget.index("session.widgetCallbacks++"),
+                        widget.index("if (receipt == AgentDisplayWindowEpoch.Receipt.FIRST) session.notifyAll()"))
+        for trigger in ("session.phase.admitAct(seq)", "session.phase.observe(seq)",
+                        "session.phase.think(seq, push)", "session.phase.stop()"):
+            self.assertIn("session.notifyAll()", source.split(trigger, 1)[1][:300])
+        self.assertIn('stopSession(session, "DISPLAY_CLOSED")', source)

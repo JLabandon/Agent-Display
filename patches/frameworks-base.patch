@@ -1620,10 +1620,10 @@ index 00000000..41f61729
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayService.java b/services/core/java/com/android/server/display/AgentDisplayService.java
 new file mode 100644
-index 00000000..dc672343
+index 00000000..3f0d18fd
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayService.java
-@@ -0,0 +1,1670 @@
+@@ -0,0 +1,1706 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -1903,6 +1903,11 @@ index 00000000..dc672343
 +            }
 +            session.windows = windows;
 +            publishFacts(session, AgentDisplayFacts.compare(priorLayers, layers(session)));
++            // Membership can change without an immediate interaction fact.
++            if (!added.isEmpty() || !removed.isEmpty()
++                    || windows.stream().anyMatch(w -> !permittedWindow(session, w))) {
++                session.notifyAll();
++            }
 +            // Publish a single bounded enrollment task. No outgoing window Binder calls here.
 +            if (added.isEmpty() && removed.isEmpty()) return;
 +            try {
@@ -2065,6 +2070,7 @@ index 00000000..dc672343
 +            publishFacts(session, kinds);
 +            session.lastSourceNs = sourceNs;
 +            session.widgetCallbacks++;
++            if (receipt == AgentDisplayWindowEpoch.Receipt.FIRST) session.notifyAll();
 +        }
 +    }
 +
@@ -2559,18 +2565,48 @@ index 00000000..dc672343
 +                });
 +    }
 +
-+    // Send every window request before waiting. Each reply owns a separate pipe, including on timeout.
-+    private int draw(Session session, List<AgentWindow> windows, Budget deadline) throws Exception {
-+        // Resolve the complete set before issuing any command. Never hold the session
-+        // monitor across a Binder call or pipe wait.
++    // WMS can publish a window before its watch is installed. Pin each epoch on
++    // first sight, including targets after a still-pending window in the snapshot.
++    private static long[] awaitEnrollment(Session session, List<AgentWindow> windows,
++            Budget deadline, AgentDisplayDemand.Lease lease) throws IOException {
 +        final long[] epochs = new long[windows.size()];
 +        synchronized (session) {
-+            for (int i = 0; i < windows.size(); i++) {
-+                final var source = session.widgets.get(windowKey(windows.get(i)));
-+                if (source == null) throw new IOException("DRAW_ENROLLMENT_PENDING");
-+                epochs[i] = source.epoch;
++            while (true) {
++                checkDemand(session, lease);
++                boolean ready = true;
++                for (int i = 0; i < windows.size(); i++) {
++                    final IBinder key = windowKey(windows.get(i));
++                    final var source = session.widgets.get(key);
++                    if (source == null) {
++                        if (epochs[i] != 0 || session.windows.stream().anyMatch(
++                                w -> key.equals(windowKey(w)))) {
++                            throw new IOException("DRAW_WINDOW_GONE");
++                        }
++                        // The WMS snapshot is ahead of updateWindows.
++                        ready = false;
++                        continue;
++                    }
++                    if (epochs[i] != 0 && epochs[i] != source.epoch) {
++                        throw new IOException("DRAW_WINDOW_GONE");
++                    }
++                    epochs[i] = source.epoch;
++                    ready &= source.hasFirstCallback();
++                }
++                if (ready) return epochs;
++                try {
++                    session.wait(deadline.left("enrollment"));
++                } catch (InterruptedException e) {
++                    Thread.currentThread().interrupt();
++                    throw new IOException("DRAW_INTERRUPTED", e);
++                }
 +            }
 +        }
++    }
++
++    // Send every window request before waiting for replies, outside the monitor.
++    private int draw(Session session, List<AgentWindow> windows, Budget deadline,
++            AgentDisplayDemand.Lease lease) throws Exception {
++        final long[] epochs = awaitEnrollment(session, windows, deadline, lease);
 +        final List<ParcelFileDescriptor> readers = new ArrayList<>();
 +        try {
 +            for (int i = 0; i < windows.size(); i++) {
@@ -2686,7 +2722,7 @@ index 00000000..dc672343
 +            if (!windows.stream().allMatch(w -> permittedWindow(session, w))) {
 +                throw new SecurityException("SECURE_OR_CROSS_USER_WINDOW");
 +            }
-+            final int drawn = session.suspend ? draw(session, windows, deadline) : 0;
++            final int drawn = session.suspend ? draw(session, windows, deadline, lease) : 0;
 +            final long captureStart = SystemClock.elapsedRealtimeNanos();
 +            final Capture captured = capture(session, lease, display, deadline);
 +            final JSONObject metadata = displayFields(session, display)
@@ -3296,10 +3332,10 @@ index 00000000..dc672343
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java b/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java
 new file mode 100644
-index 00000000..e0ee5dbb
+index 00000000..cc3b9f7a
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,94 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -3382,6 +3418,11 @@ index 00000000..e0ee5dbb
 +        mDigest = digest;
 +        if (previous == null) return Receipt.FIRST;
 +        return digest.equals(previous) ? Receipt.REPEATED : Receipt.CHANGED;
++    }
++
++    // Even UNKNOWN structure proves that the current watch was installed.
++    boolean hasFirstCallback() {
++        return !mRetired && mSequence > 0;
 +    }
 +
 +    Stamp stamp() {
