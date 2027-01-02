@@ -233,10 +233,11 @@ class Trial:
                 require(swipe["dispatchStatus"] == "INPUT_FINISHED", "Swipe was interrupted")
                 after_swipe = self.pull(display, after=swipe["actionId"])
                 counters = self.client.status(display)["phaseCounters"]
-                require(counters.get("ACT.confirmed", 0) > 0
-                        and not any(".pushDemand.ACT" in key or ".pushDemand.OBSERVE" in key
-                                    for key in counters), "ACT suppression counters failed")
-                print_json(dict(actChangeCount=counters["ACT.confirmed"],
+                # Focusable ancestors overlap the clickable rows. Scrolling alone
+                # need not produce a unique changed receiver under the hit policy.
+                require(not any(".pushDemand.ACT" in key or ".pushDemand.OBSERVE" in key
+                                for key in counters), "Swipe acquired a prohibited demand")
+                print_json(dict(actChangeCount=counters.get("ACT.confirmed", 0),
                                 postActionId=after_swipe[0]["observationId"],
                                 phaseCounters=counters))
             print_json(swipe)
@@ -247,8 +248,41 @@ class Trial:
                        and swipe["dispatchNs"] <= e["guestNs"] <= ack["guestNs"]]
             require(len(set(offsets)) >= 2 and offsets[-1] == ack["value"] > 0,
                     "Swipe did not produce several scroll positions before UP")
-            focus = self.client.act(display, width / 2, height - 55,
-                                    phase_seq=self.begin(display, after_swipe))
+
+        # Use the plain fixture for the positive control: its button has no
+        # overlapping focusable input container. Check the current ACT only.
+        with self.display() as display:
+            first = self.launch(display)
+            x, y = target_center(decode(first))
+            height = first[0]["height"]
+            with self.stream(display, first):
+                before = self.client.status(display)
+                with ThreadPoolExecutor(1) as worker:
+                    job = worker.submit(self.client.send_input, display, "swipe",
+                                        x, height - 147, x, height - 294, 1000,
+                                        phase_seq=before["phaseSeq"])
+                    wait_until(lambda: not job.done() and self.client.status(display)["phase"] == "ACT",
+                               description="active gesture before target movement")
+                    self.stimulate(display, "move")
+                    action = job.result(timeout=9)
+                moved = self.pull(display, after=action["actionId"])
+                counters = self.client.status(display)["phaseCounters"]
+                print_json(dict(movement=action, phaseCounters=counters))
+                require(action["dispatchStatus"] == "INPUT_FINISHED"
+                        and target_center(decode(moved)) == (x, y + 180),
+                        "Positive control did not move the target")
+                require(any(e["kind"] == "change_move"
+                            and action["dispatchNs"] <= e["guestNs"] <= action["dispatchEndNs"]
+                            for e in self.events(display)), "Movement missed the gesture")
+                require(counters.get("ACT.confirmed", 0) > before["phaseCounters"].get("ACT.confirmed", 0),
+                        "Target movement was not confirmed in ACT")
+                require(not any(".pushDemand.ACT" in k or ".pushDemand.OBSERVE" in k for k in counters),
+                        "Target movement acquired a prohibited demand")
+
+        with self.display() as display:
+            editor = self.launch(display, extra=("--ez", "input", "true"))
+            focus = self.client.act(display, editor[0]["width"] / 2, editor[0]["height"] - 55,
+                                    phase_seq=self.begin(display, editor))
             require(focus["dispatchStatus"] == "INPUT_FINISHED", "Editor focus rejected")
             focused = self.pull(display, after=focus["actionId"])
             action = self.client.send_input(display, "text", "ad7",
