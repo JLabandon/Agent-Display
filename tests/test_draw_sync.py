@@ -92,7 +92,13 @@ class DrawSyncTests(unittest.TestCase):
         self.assertIn('else if (!"UNSUPPORTED".equals(result))', draw)
         self.assertIn('throw new IOException("DRAW_" + result)', draw)
         self.assertIn('if (drawn == 0) throw', draw)
-        self.assertIn('current.epoch != epochs[i]', draw)
+        check = "checkWindowEpoch(session, windowKey(windows.get(i)), epochs[i])"
+        self.assertIn(check, draw.split('if ("WINDOW_GONE".equals(result))')[1].split('throw new IOException')[0])
+        self.assertIn(check, draw.split("if (drawn == 0)")[1].split("return drawn;")[0])
+        guard = source.split("private static void checkWindowEpoch(", 1)[1].split(
+            "private static long[] awaitEnrollment(", 1)[0]
+        self.assertIn("current != null && current.epoch == epoch", guard)
+        self.assertLess(guard.index("!permittedWindow"), guard.index("throw new StaleDrawTarget()"))
         self.assertIn('reader.close()', draw)
 
     def test_enrollment_wait_rechecks_identity_and_budget(self):
@@ -100,7 +106,7 @@ class DrawSyncTests(unittest.TestCase):
         gate = source.split("private static long[] awaitEnrollment(", 1)[1].split(
             "private int draw(", 1)[0]
         steps = ["synchronized (session)", "while (true)", "checkDemand(session, lease)",
-                 "epochs[i] != source.epoch", "source.hasFirstCallback()", "if (ready)",
+                 "if (epochs[i] != 0) checkWindowEpoch(session, key, epochs[i])", "source.hasFirstCallback()", "if (ready)",
                  'session.wait(deadline.left("enrollment"))', "Thread.currentThread().interrupt()"]
         self.assertEqual([gate.index(step) for step in steps], sorted(gate.index(step) for step in steps))
         for token in [".pipe", ".stamp()", "supported(", "executeCommand(", "Thread.sleep("]:

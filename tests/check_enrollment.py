@@ -18,10 +18,27 @@ methods = ''.join([
     section('    private void updateWindows(', '    private static void sourceOverflow('),
     section('    private static void watchResult(', '    private static List<Layer> layers('),
     section('    public void widget(', '    private static ThreadPoolExecutor shellPool('),
-    section('    private static void checkDemand(', '    private static boolean supported('),
+    section('    private static void stopSession(', '    private static boolean supported('),
     section('    private static boolean supported(', '    private static String watchWindow('),
-    section('    private static int remaining(', '    private static void write(Session'),
+    # Substitute WMS and pixel capture only. Keep admission, cleanup and delivery.
+    section('    private Delivery produce(', '            final long renderRequestedNs ='),
+    """            final var windows = session.windows;
+            session.ids.add(request);
+            draw(session, windows, deadline, lease);
+            return new Delivery(new JSONObject().put("requestId", request), new byte[]{1});
+""",
+    section('        } catch (Exception e) {\n            synchronized (session) {\n                session.lastError',
+            '    private Capture capture('),
+    section('    private static void markDelivery(', '    private static boolean disconnected('),
+    section('    private void subscribe(', '    private record InputAction'),
+    Path(__file__).with_name('SubscriptionCheck.in').read_text(),
+    section('    private static long deadline(', '    private static void write(Session'),
 ])
+# Observe waits under the real monitor without relying on timing or clock calls.
+methods = methods.replace('session.wait(deadline.left("enrollment"))',
+                          'events.add("check"); session.wait(deadline.left("enrollment"))')
+methods = methods.replace('session.wait(Math.max(1, Math.min(STREAM_POLL_MS,',
+                          'events.add("idle"); session.wait(Math.max(1, Math.min(STREAM_POLL_MS,')
 view = Path(sys.argv[1]) / 'core/java/android/view/AgentDisplayViewPolicy.java'
 policy = view.read_text()
 methods += policy[policy.index('    static class Completion {'):policy.rindex('}')]

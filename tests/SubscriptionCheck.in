@@ -1,0 +1,168 @@
+    static final int STREAM_POLL_MS = 5000;
+    static class JSONObject {
+        String requestId;
+        JSONObject put(String key, String value) {
+            if ("requestId".equals(key)) requestId = value;
+            return this;
+        }
+    }
+    record Delivery(JSONObject metadata, byte[] image) {}
+    static JSONObject sessionFields(Session s) { return new JSONObject(); }
+    static JSONObject thinkFields(Session s) { return new JSONObject(); }
+    static JSONObject phaseFields(Session s, JSONObject o) { return o; }
+    static void phaseEvidence(Session s, String event, AgentDisplayPhase.Ticket t) {}
+    static String logScope(Session s, long seq) { return ""; }
+    static class BackgroundThread {
+        static BackgroundThread getHandler() { return new BackgroundThread(); }
+        void post(Runnable task) {}
+    }
+    static final String TAG = "host";
+    static class Slog { static void i(String tag, String message) {} }
+    static boolean disconnected(FileDescriptor f) { return current.disconnect; }
+    static void write(Session s, FileDescriptor f, Delivery d) throws IOException {
+        if (d.image.length == 0) return;
+        if (s.failWrite) throw new IOException("WRITE_FAILED");
+        s.writes.add(d.metadata.requestId);
+        events.add("image");
+    }
+
+    void expectEvent(String name) throws Exception {
+        String actual = events.poll(3, TimeUnit.SECONDS);
+        assert name.equals(actual) : name + " got " + actual + " reason=" + s.stopReason;
+    }
+    void released() {
+        assert !s.producer.isLocked() && s.demand.activeId() == null;
+        assert ParcelFileDescriptor.live == 0;
+    }
+    void end(String reason) throws Exception {
+        if (reason.equals("SESSION_STOPPED")) {
+            synchronized (s) { stopSession(s, reason); }
+        }
+        worker.join(3000);
+        assert !worker.isAlive() && !s.phase.connected();
+        assert reason.equals(s.stopReason) : reason + " got " + s.stopReason;
+        released();
+    }
+
+    void runCase(String mode) throws Exception {
+        windows(a, b);
+        callback(a, "UNKNOWN");
+        long oldEpoch = s.widgets.get(b.client()).epoch;
+        boolean poll = Set.of("gone", "sent", "unverified", "eof", "io").contains(mode);
+        if (poll || mode.equals("write")) callback(b, "UNKNOWN");
+        if (poll) b.client().confirmation = new CompletableFuture<>();
+        s.disconnect = mode.equals("disconnect");
+        s.failWrite = mode.equals("write");
+        worker = new Thread(() -> {
+            try {
+                subscribe(s, 60, new FileDescriptor());
+            } catch (Exception error) {
+                result = error.getMessage();
+            } finally {
+                events.add("exit");
+            }
+        });
+        worker.setDaemon(true);
+        worker.start();
+        if (s.disconnect) {
+            end("SUBSCRIPTION_DISCONNECTED");
+            return;
+        }
+        expectEvent("idle");
+        synchronized (s) { push(); s.notifyAll(); }
+        if (s.failWrite) {
+            end("WRITE_FAILED");
+            return;
+        }
+        expectEvent(poll ? "poll" : "check");
+        boolean replace = mode.equals("replace") || mode.equals("sent");
+        synchronized (s) {
+            assert s.demand.activeId() != null && !s.phase.pending();
+            switch (mode) {
+                case "act" -> s.phase.admitAct(2);
+                case "stop" -> stopSession(s, "SESSION_STOPPED");
+                case "close" -> s.closed = true;
+                case "secure" -> windows(a, new AgentWindow(b.client(), true));
+                case "unverified" -> {}
+                default -> windows(a);
+            }
+            if (replace) {
+                windows(a, b);
+                assert s.widgets.get(b.client()).epoch != oldEpoch;
+                widget(1, b.client(), oldEpoch, 1, "UNKNOWN", 3);
+                push();
+            }
+            if (poll) {
+                b.client().confirmation.complete(switch (mode) {
+                    case "sent" -> "DRAWN";
+                    case "eof" -> "";
+                    case "io" -> "OTHER";
+                    default -> "WINDOW_GONE";
+                });
+                b.client().confirmation = null;
+            }
+            s.notifyAll();
+        }
+        String fatal = switch (mode) {
+            case "secure", "unverified" -> "DRAW_WINDOW_GONE";
+            case "eof" -> "WINDOW_GONE";
+            case "io" -> "DRAW_OTHER";
+            case "close" -> "DISPLAY_CLOSED";
+            case "stop" -> "SESSION_STOPPED";
+            default -> null;
+        };
+        if (fatal != null) {
+            end(fatal);
+            assert s.writes.isEmpty();
+            return;
+        }
+        if (replace) {
+            expectEvent("check");
+            synchronized (s) {
+                assert s.ids.size() == 2 && ParcelFileDescriptor.live == 0;
+                assert !s.widgets.get(b.client()).hasFirstCallback();
+                callback(b, "UNKNOWN");
+            }
+        } else {
+            expectEvent("idle");
+            synchronized (s) {
+                released();
+                assert s.phase.connected() && s.ids.size() == 1 && s.writes.isEmpty();
+                if (!mode.equals("act")) { push(); s.notifyAll(); }
+            }
+            if (mode.equals("act")) {
+                end("SESSION_STOPPED");
+                return;
+            }
+        }
+        expectEvent("image");
+        expectEvent("idle");
+        assert s.ids.size() == 2 && !s.ids.get(0).equals(s.ids.get(1));
+        assert s.writes.equals(List.of(s.ids.get(1)));
+        assert a.client().sent == (poll ? 2 : 1);
+        assert b.client().sent == (poll ? 1 : 0) + (replace ? 1 : 0);
+        end("SESSION_STOPPED");
+    }
+
+    static void subscriptions() throws Exception {
+        for (String mode : List.of("remove", "replace", "gone", "sent", "secure", "unverified",
+                "eof", "io", "act", "stop", "close", "write", "disconnect")) {
+            System.out.println("subscription case " + mode);
+            new EnrollmentCheck(false).runCase(mode);
+        }
+        var h = new EnrollmentCheck();
+        h.windows(h.a);
+        h.worker = new Thread(() -> {
+            try {
+                h.produce(h.s, h.s.phase.pull(1, null), "pull",
+                        new Budget(h.s, "pull", 0, Long.MAX_VALUE), null, 0, null);
+            } catch (Exception error) {
+                h.result = error.getMessage();
+            }
+        });
+        h.worker.setDaemon(true);
+        h.worker.start();
+        h.waiting();
+        h.windows();
+        h.finish("DRAW_WINDOW_GONE");
+    }

@@ -1620,10 +1620,10 @@ index 00000000..41f61729
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayService.java b/services/core/java/com/android/server/display/AgentDisplayService.java
 new file mode 100644
-index 00000000..3f0d18fd
+index 00000000..94d2499b
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayService.java
-@@ -0,0 +1,1706 @@
+@@ -0,0 +1,1730 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -2565,6 +2565,23 @@ index 00000000..3f0d18fd
 +                });
 +    }
 +
++    private static final class StaleDrawTarget extends IOException {
++        StaleDrawTarget() { super("DRAW_WINDOW_GONE"); }
++    }
++
++    // Called with the session monitor held. Only a previously pinned, permitted
++    // target can become stale. A missing pipe reply alone is never evidence.
++    private static void checkWindowEpoch(Session session, IBinder key, long epoch)
++            throws IOException {
++        final var current = session.widgets.get(key);
++        if (current != null && current.epoch == epoch) return;
++        if (epoch == 0 || session.closed || session.sourceOverflow
++                || session.windows.stream().anyMatch(w -> !permittedWindow(session, w))) {
++            throw new IOException("DRAW_WINDOW_GONE");
++        }
++        throw new StaleDrawTarget();
++    }
++
 +    // WMS can publish a window before its watch is installed. Pin each epoch on
 +    // first sight, including targets after a still-pending window in the snapshot.
 +    private static long[] awaitEnrollment(Session session, List<AgentWindow> windows,
@@ -2577,17 +2594,15 @@ index 00000000..3f0d18fd
 +                for (int i = 0; i < windows.size(); i++) {
 +                    final IBinder key = windowKey(windows.get(i));
 +                    final var source = session.widgets.get(key);
++                    if (epochs[i] != 0) checkWindowEpoch(session, key, epochs[i]);
 +                    if (source == null) {
-+                        if (epochs[i] != 0 || session.windows.stream().anyMatch(
++                        if (session.windows.stream().anyMatch(
 +                                w -> key.equals(windowKey(w)))) {
 +                            throw new IOException("DRAW_WINDOW_GONE");
 +                        }
 +                        // The WMS snapshot is ahead of updateWindows.
 +                        ready = false;
 +                        continue;
-+                    }
-+                    if (epochs[i] != 0 && epochs[i] != source.epoch) {
-+                        throw new IOException("DRAW_WINDOW_GONE");
 +                    }
 +                    epochs[i] = source.epoch;
 +                    ready &= source.hasFirstCallback();
@@ -2622,7 +2637,8 @@ index 00000000..3f0d18fd
 +                }
 +            }
 +            int drawn = 0;
-+            for (var reader : readers) {
++            for (int i = 0; i < readers.size(); i++) {
++                final var reader = readers.get(i);
 +                final StructPollfd poll = new StructPollfd();
 +                poll.fd = reader.getFileDescriptor();
 +                poll.events = (short) (OsConstants.POLLIN | OsConstants.POLLHUP);
@@ -2637,16 +2653,18 @@ index 00000000..3f0d18fd
 +                deadline.left("reply");
 +                if ("DRAWN".equals(result)) drawn++;
 +                else if (!"UNSUPPORTED".equals(result)) {
++                    if ("WINDOW_GONE".equals(result)) {
++                        synchronized (session) {
++                            checkWindowEpoch(session, windowKey(windows.get(i)), epochs[i]);
++                        }
++                    }
 +                    throw new IOException("DRAW_" + result);
 +                }
 +            }
 +            if (drawn == 0) throw new IOException("DRAW_UNSUPPORTED");
 +            synchronized (session) {
 +                for (int i = 0; i < windows.size(); i++) {
-+                    final var current = session.widgets.get(windowKey(windows.get(i)));
-+                    if (current == null || current.epoch != epochs[i]) {
-+                        throw new IOException("DRAW_WINDOW_GONE");
-+                    }
++                    checkWindowEpoch(session, windowKey(windows.get(i)), epochs[i]);
 +                }
 +            }
 +            return drawn;
@@ -3007,8 +3025,14 @@ index 00000000..3f0d18fd
 +                try {
 +                    final String request = UUID.randomUUID().toString();
 +                    final var deadline = new Budget(session, request, SystemClock.uptimeMillis(), end);
-+                    final Delivery delivery = produce(session, ticket, request, deadline, null,
-+                            SystemClock.elapsedRealtimeNanos(), out);
++                    final Delivery delivery;
++                    try {
++                        delivery = produce(session, ticket, request, deadline, null,
++                                SystemClock.elapsedRealtimeNanos(), out);
++                    } catch (StaleDrawTarget stale) {
++                        // capturing consumed this change. Only a new invalidation may wake us.
++                        continue;
++                    }
 +                    markDelivery(session, ticket, delivery, out, deadline);
 +                } catch (Exception error) {
 +                    synchronized (session) {

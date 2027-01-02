@@ -11,6 +11,9 @@ import java.util.concurrent.locks.ReentrantLock;
 class EnrollmentCheck {
     static final int MAX_WINDOWS = 16;
     static class Session {
+        String stopReason = "", lastError;
+        boolean disconnect, failWrite;
+        final List<String> ids = new ArrayList<>(), writes = new ArrayList<>();
         final AgentDisplayPhase phase = new AgentDisplayPhase();
         final AgentDisplayDemand demand = new AgentDisplayDemand(phase);
         final AgentDisplayFacts facts = new AgentDisplayFacts("0222110", 2);
@@ -40,6 +43,8 @@ class EnrollmentCheck {
     static class Trace {
         static int TRACE_TAG_WINDOW_MANAGER;
         static boolean isTagEnabled(int tag) { return false; }
+        static void traceBegin(int tag, String name) {}
+        static void traceEnd(int tag) {}
         static void instant(int tag, String text) {}
     }
     static final BlockingQueue<String> events = new LinkedBlockingQueue<>();
@@ -47,8 +52,6 @@ class EnrollmentCheck {
         static volatile long now;
         static long elapsedRealtimeNanos() { return now * 1000000; }
         static long uptimeMillis() {
-            // Only a wait-budget check occurs while holding the session monitor.
-            if (Thread.holdsLock(current)) events.add("check");
             return now;
         }
     }
@@ -101,12 +104,13 @@ class EnrollmentCheck {
     }
     // SERVICE
 
-    EnrollmentCheck() {
+    EnrollmentCheck() { this(true); }
+    EnrollmentCheck(boolean connected) {
         current = s;
         SystemClock.now = 0;
         events.clear();
         ParcelFileDescriptor.opened = 0;
-        s.phase.subscribe();
+        if (connected) s.phase.subscribe();
     }
     void windows(AgentWindow... targets) { updateWindows(s, List.of(targets), 1, false); }
     void callback(AgentWindow window, String digest) {
@@ -196,6 +200,7 @@ class EnrollmentCheck {
         System.out.println("PASS pending Push, pipe first, no facts, UNKNOWN, next Push");
     }
     public static void main(String[] args) throws Exception {
+        subscriptions();
         dialog();
         var h = new EnrollmentCheck();
         h.windows(h.a);
