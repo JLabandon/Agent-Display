@@ -806,8 +806,8 @@ def main():
         if props["ro.debuggable"] != "1":
             raise Blocked("ADB target is a stock user image. Patched userdebug Cuttlefish required")
         help_text = client.run("shell", "cmd", "display", "agentdisplay", "help")
-        if b"protocol=7" not in help_text:
-            raise Blocked("AgentDisplay shell/frame protocol 7 is unavailable on this image")
+        if b"protocol=8" not in help_text:
+            raise Blocked("AgentDisplay shell/frame protocol 8 is unavailable on this image")
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
         prerequisite_error = str(error)
     else:

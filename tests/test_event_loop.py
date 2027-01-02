@@ -386,11 +386,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.start()
         await self.next_plan()
         failed = pushed(2, 2, "failed")
-        failed[0].update(captureStatus="FAILED", messageWatermark=1, history=[dict(id=1)])
+        failed[0].update(captureStatus="FAILED")
         await self.device.waiting.put(failed)
         with self.assertRaisesRegex(RuntimeError, "capture failed"):
             await self.job
-        self.assertEqual(self.runtime.history.cursor, 0)
         self.assertFalse(self.device.received)
 
     async def test_pull_only_does_not_need_subscription(self):

@@ -1,4 +1,4 @@
-"""One independent protocol 7 observation. Never retry the first image."""
+"""One independent protocol 8 observation. Never retry the first image."""
 import argparse
 import asyncio
 from contextlib import aclosing

@@ -1,9 +1,9 @@
-"""Protocol 6 session policy. The order is shared with AgentDisplayFacts.Kind."""
+"""Protocol 8 session policy. The order is shared with AgentDisplayFacts.Kind."""
 from dataclasses import dataclass
 import hashlib
 import json
 
-KINDS = ("BLOCKED", "LOST", "MOVED", "ADDED", "MESSAGE", "NONE")
+KINDS = ("BLOCKED", "LOST", "MOVED", "ADDED", "RESERVED", "NONE")
 MODES = ("ignore", "defer", "immediate")
 PRESETS = ("selective", "pull-only")
 SELECTIVE = ("immediate", "immediate", "immediate", "defer", "defer", "ignore")
@@ -22,7 +22,7 @@ class Policy:
         for rule in self.overrides:
             key, _, mode = rule.partition("=")
             if (self.name != "selective" or key not in KINDS or mode not in MODES
-                    or key in seen or key in ("NONE", "MESSAGE")):
+                    or key in seen or key in ("NONE", "RESERVED")):
                 raise ValueError("Expected a unique selective fact override, e.g. ADDED=immediate")
             seen.add(key)
 

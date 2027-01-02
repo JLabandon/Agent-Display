@@ -28,6 +28,10 @@ jdk = Path(os.environ['JAVA_HOME']) / 'bin'
 with tempfile.TemporaryDirectory() as folder:
     tmp = Path(folder)
     (tmp / 'Host.java').write_text(host)
+    walk = state[state.index('    private enum Coverage'):state.rindex('}')]
+    walk = walk.replace('android.widget.', '').replace('android.text.InputType.TYPE_NULL', '0')
+    widget = Path(__file__).with_name('WidgetCheck.in').read_text()
+    (tmp / 'WidgetCheck.java').write_text(widget.replace('// WALK', walk))
     (tmp / 'Trace.java').write_text('''package android.os;
 public class Trace {
     public static final long TRACE_TAG_VIEW = 1;
@@ -46,3 +50,4 @@ public class SystemClock {
     subprocess.run([jdk / 'javac', '-d', tmp, view / 'AgentDisplayViewPolicy.java',
                     *tmp.glob('*.java')], check=True)
     subprocess.run([jdk / 'java', '-ea', '-cp', tmp, 'android.view.Host'], check=True)
+    subprocess.run([jdk / 'java', '-ea', '-cp', tmp, 'android.view.WidgetCheck'], check=True)

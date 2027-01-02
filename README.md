@@ -75,12 +75,14 @@ adb -s "$DEVICE_SERIAL" shell getprop sys.boot_completed | tee "$BUILD_RECORD/pa
 adb -s "$DEVICE_SERIAL" shell cmd display agentdisplay help
 ```
 
-## Execution and protocol 7
+## Execution and protocol 8
+
+Protocol 7 guests require the older client. Each successful image carries `events`, e.g. `[{"type":"live","text":"Saved"}]` or `[]`. Events alone never request a frame. Pull and Push drain the same session FIFO on successful write, even when a later plan supersedes the recipient. There is no replay or acknowledgement. Capacity is 1–32 (oldest dropped), text is capped at 96 UTF-16 units, and rule digit 5 (zero-based) is fixed at 1. The client accepts live, error and toast. Standard text Toast requires a single unchanged non-secure enrolled window matching the app UID and user on the final display. Show acceptance does not guarantee visible pixels. Only changes sampled by the existing widget walk are visible.
 
 Use a matching host and guest. The client checks the shell version before allocating a display. Protocol 5 is reproducible at commit `96532d4979709257131178f488fdec765c65c662`. Use an isolated userdebug guest. Shell UID, owner token on stdin, current user, generation and display routing remain enforced. Secure and protected captures are denied.
 
 * OBSERVE issues one Pull with a 5000 ms default device budget. For suspended View roots, the service sends one frame request per window before collecting individual replies under a shared deadline. A positive HWUI frame callback indicates buffer production. The screenshot fence covers the returned buffer. Neither establishes which application frame SurfaceFlinger sampled. Check `captureStatus`, `drawnWindows`, `widgetCoverage`, and the fixture pixels separately.
-* THINK consumes the latest Pull. The selective policy requests a full Push for blocked, lost or moved center-point receivers. A dirty bit survives the Pull-to-THINK gap and coalesces updates during capture. A superseded Push is discarded before writing. The subscriber has an overall deadline. The Pull-only preset disables proactive images. Both presets retain short non-editable live-region feedback in a bounded tail. Replacement plans can read the same feedback. Only the winning plan advances the message cursor when the Runtime commits input. Added controls appear on a later image only if still present.
+* THINK consumes the latest Pull. The selective policy requests a full Push for blocked, lost or moved center-point receivers. A dirty bit survives the Pull-to-THINK gap and coalesces updates during capture. A superseded Push is discarded before writing. The subscriber has an overall deadline. The Pull-only preset disables proactive images. Both presets collect visible live-region labels (including descendants) and explicit TextView errors. Added controls appear on a later image only if still present.
 * ACT commits at the Runtime's final serial plan check. Updates already processed invalidate late plans. Changes unknown to the Runtime can still race dispatch. Android receives one display-targeted input sequence, followed by an immediate explicit Pull. Failed or ambiguous input is never retried. INPUT_FINISHED describes dispatch only. Use the fixture log and the independent state marker to assess the target and image.
 
 The application publishes a bounded native View snapshot on enrollment, layout, relevant widget mutation or live-region notification. Pixel-only invalidation is outside this monitor. External producers and complex hierarchies may have partial coverage. Window epochs reject obsolete callbacks. Use enrollment status and the fixture event log to check structural updates.
@@ -108,7 +110,7 @@ adb -s "$DEVICE_SERIAL" shell cmd display agentdisplay help
 adb -s "$DEVICE_SERIAL" install -r build/out/hwui/probe.apk
 python3 runtime/demo.py --serial "$DEVICE_SERIAL" --policy selective --mode push --late-planner --out build/out/selective
 python3 runtime/demo.py --serial "$DEVICE_SERIAL" --policy pull-only --mode loop --out build/out/pull
-python3 tests/revision.py --serial "$DEVICE_SERIAL" --cases R1 R2 R3 R4 R5 R6 R7 R8 --out build/out/events
+python3 tests/revision.py --serial "$DEVICE_SERIAL" --cases R1 R2 R3 R4 R5 R6 R7 R8 R9 --out build/out/events
 python3 tests/acceptance.py --serial "$DEVICE_SERIAL" --cases F01 F03 F08 F11 F14 --out build/out/functional
 bash tests/acceptance-matrix.sh "$DEVICE_SERIAL" build/out/matrix "$TRACE_PROCESSOR"
 ```
@@ -161,7 +163,7 @@ With the fixture installed, use a fresh output directory for every run.
 ```sh
 python3 -m pip install Pillow
 python3 -c 'from PIL import features; assert features.check("webp")'
-python3 tests/observation_matrix.py --serial "$DEVICE_SERIAL" --out "$OUT/matrix7"
+python3 tests/observation_matrix.py --serial "$DEVICE_SERIAL" --out "$OUT/matrix8"
 ```
 
 Add `--dry-run` to list the seven draw commands. A live run also interleaves
@@ -169,7 +171,7 @@ default and 10000 ms sessions, checks a separate 1 ms request for timeout and
 demand cleanup, then checks both survivors. An unexpected success is reported
 without retry. Each tap or move scores only the first resulting image.
 
-## On-demand draw synchronization (protocol 7)
+## On-demand draw synchronization (protocol 8)
 
 The suspended policy remains fixed while the display is ON. Initial Pull,
 subsequent Pull and selective Push use the same producer. Each supported

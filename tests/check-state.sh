@@ -18,5 +18,5 @@ trap 'rm -rf "$out"' EXIT
 "$jdk/bin/java" -cp "$out" com.android.server.display.DemandCheck
 "$jdk/bin/java" -cp "$out" com.android.server.display.FactsCheck
 "$jdk/bin/javac" -d "$out" "$base/core/java/android/view/AgentDisplayViewPolicy.java" "$root/tests/ViewCheck.java"
-"$jdk/bin/java" -cp "$out" android.view.ViewCheck
+"$jdk/bin/java" -ea -cp "$out" android.view.ViewCheck
 "$jdk/bin/java" -cp "$out" com.android.server.display.OptionsCheck

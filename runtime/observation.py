@@ -1,4 +1,4 @@
-"""Protocol 7 creation options and lightweight image validation."""
+"""Protocol 8 creation options and lightweight image validation."""
 import argparse
 import re
 import struct

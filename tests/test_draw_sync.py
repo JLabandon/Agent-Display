@@ -13,8 +13,8 @@ class DrawSyncTests(unittest.TestCase):
         for mode in (None, "produced", "committed"):
             c = Client("adb", "serial", policy.Policy())
             for suspend, hz in ((True, None), (False, None), (False, 0), (False, 1)):
-                response = dict(protocol=7, encoding="png", observationTimeoutMs=5000, rules=c.policy.wire, capacity=c.policy.capacity)
-                with patch.object(Client, "run", side_effect=[b"protocol=7", json.dumps(response)]) as run:
+                response = dict(protocol=8, encoding="png", observationTimeoutMs=5000, rules=c.policy.wire, capacity=c.policy.capacity)
+                with patch.object(Client, "run", side_effect=[b"protocol=8", json.dumps(response)]) as run:
                     c.create(suspend=suspend, control_hz=hz, mode=mode if suspend else None)
                     argv = run.call_args.args
                     self.assertEqual(argv[4], "create" if hz is None else "control")

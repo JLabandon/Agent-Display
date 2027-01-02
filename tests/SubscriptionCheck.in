@@ -1,8 +1,15 @@
     static final int STREAM_POLL_MS = 5000;
+    static class JSONArray extends ArrayList<JSONObject> {
+        void put(JSONObject item) { add(item); }
+    }
     static class JSONObject {
+        String text;
+        JSONArray batch;
+        void put(String key, JSONArray value) { assert key.equals("events"); batch = value; }
         String requestId;
         JSONObject put(String key, String value) {
             if ("requestId".equals(key)) requestId = value;
+            if ("text".equals(key)) text = value;
             return this;
         }
     }
@@ -14,14 +21,24 @@
     static String logScope(Session s, long seq) { return ""; }
     static class BackgroundThread {
         static BackgroundThread getHandler() { return new BackgroundThread(); }
-        void post(Runnable task) {}
+        static final Queue<Runnable> tasks = new ArrayDeque<>();
+        void post(Runnable task) { tasks.add(task); }
+        static void flush() { while (!tasks.isEmpty()) tasks.remove().run(); }
     }
     static final String TAG = "host";
     static class Slog { static void i(String tag, String message) {} }
     static boolean disconnected(FileDescriptor f) { return current.disconnect; }
     static void write(Session s, FileDescriptor f, Delivery d) throws IOException {
+        write(s, f, d, null);
+    }
+    static void write(Session s, FileDescriptor f, Delivery d, ArrayDeque<Event> batch) throws IOException {
         if (d.image.length == 0) return;
+        assert !Thread.holdsLock(s);
+        assert d.metadata.batch != null;
+        if (s.during != null) s.during.run();
         if (s.failWrite) throw new IOException("WRITE_FAILED");
+        s.last = d.metadata.batch.stream().map(o -> o.text).toList();
+        batch.clear();
         s.writes.add(d.metadata.requestId);
         events.add("image");
     }
@@ -47,6 +64,7 @@
     void runCase(String mode) throws Exception {
         windows(a, b);
         callback(a, "UNKNOWN");
+        s.widgets.get(b.client()).updateMessages(Map.of(1, new Event("live", "brief")), s.facts);
         long oldEpoch = s.widgets.get(b.client()).epoch;
         boolean poll = Set.of("gone", "sent", "unverified", "eof", "io").contains(mode);
         if (poll || mode.equals("write")) callback(b, "UNKNOWN");
@@ -138,13 +156,129 @@
         expectEvent("image");
         expectEvent("idle");
         assert s.ids.size() == 2 && !s.ids.get(0).equals(s.ids.get(1));
+        assert s.last.equals(List.of("brief"));
         assert s.writes.equals(List.of(s.ids.get(1)));
         assert a.client().sent == (poll ? 2 : 1);
         assert b.client().sent == (poll ? 1 : 0) + (replace ? 1 : 0);
         end("SESSION_STOPPED");
     }
 
+    static void send(Session s, AgentDisplayPhase.Ticket ticket, String... expected) throws Exception {
+        var packet = new Delivery(new JSONObject().put("requestId", "test"), new byte[]{1});
+        markDelivery(s, ticket, packet, new FileDescriptor(), new Budget(s, "test", 0, Long.MAX_VALUE));
+        assert s.last.equals(List.of(expected)) : s.last;
+    }
+
+    static void sources() throws Exception {
+        var h = new EnrollmentCheck();
+        var s = h.s;
+        h.windows(h.a);
+        h.callback(h.a, "live");
+        s.phase.think(1, true);
+        s.phase.capturing(s.phase.nextPush());
+        h.widget(1, h.a.client(), s.widgets.get(h.a.client()).epoch, 2, "live", 3);
+        h.toast(0, 10101, "primary");
+        h.toast(1, 10102, "wrong");
+        h.toast(1, 110101, "user");
+        h.toast(1, 10101, "ok");
+        BackgroundThread.flush();
+        assert !s.phase.pending() && s.demand.activeId() == null;
+        assert List.copyOf(s.facts.take()).equals(List.of(new Event("live", "brief"),
+                new Event("toast", "ok")));
+        var push = s.phase.nextPush();
+        h.widget(1, h.a.client(), s.widgets.get(h.a.client()).epoch, 3, "target", 4);
+        assert !s.phase.pending();
+        h.widget(1, h.a.client(), s.widgets.get(h.a.client()).epoch, 4, "moved", 5);
+        assert s.phase.pending() && s.facts.last.contains("MOVED");
+        s.phase.capturing(push);
+        send(s, push, "changed");
+        h.toast(1, 10101, "stale");
+        h.windows(new AgentWindow(h.a.client(), true));
+        h.toast(1, 10101, "secure");
+        h.windows(h.a, h.b);
+        h.toast(1, 10101, "ambiguous");
+        h.windows(h.a);
+        h.toast(1, 10101, "reused");
+        var other = new Session();
+        h.mTracked.put(1, other);
+        BackgroundThread.flush();
+        assert s.facts.take().isEmpty() && other.facts.take().isEmpty();
+        other.logicalId = 2;
+        s.phase.observe(2);
+        s.facts.offer(new Event("live", "one"));
+        other.facts.offer(new Event("live", "two"));
+        var barrier = new CyclicBarrier(2);
+        s.during = other.during = () -> {
+            try { barrier.await(2, TimeUnit.SECONDS); }
+            catch (Exception e) { throw new AssertionError(e); }
+        };
+        var parallel = new FutureTask<Void>(() -> {
+            send(other, other.phase.pull(1, null), "two");
+            return null;
+        });
+        new Thread(parallel).start();
+        send(s, s.phase.pull(3, null), "one");
+        parallel.get();
+        events.clear();
+        System.out.println("Widget, Toast ownership and parallel displays passed");
+    }
+
+    static void eventDelivery() throws Exception {
+        sources();
+        var s = new Session();
+        var pull = s.phase.pull(1, null);
+        var a = new Event("live", "a");
+        var b = new Event("error", "b");
+        send(s, pull);
+        s.facts.offer(a);
+        s.during = () -> { synchronized (s) { s.facts.offer(b); } };
+        send(s, pull, "a");
+        s.during = null;
+        send(s, pull, "b");
+        s.phase.subscribe();
+        s.phase.think(1, true);
+        s.phase.invalidate();
+        var push = s.phase.nextPush();
+        s.phase.capturing(push);
+        send(s, push);
+        s.facts.offer(a);
+        s.phase.invalidate();
+        int count = s.writes.size();
+        send(s, push);
+        assert s.writes.size() == count;
+        s.phase.capturing(push);
+        send(s, push, "a");
+        s.phase.observe(2);
+        pull = s.phase.pull(3, null);
+        send(s, pull);
+        s.facts.offer(a);
+        markDelivery(s, pull, new Delivery(new JSONObject(), new byte[0]), new FileDescriptor(),
+                new Budget(s, "error", 0, Long.MAX_VALUE));
+        s.failWrite = true;
+        s.during = () -> s.facts.offer(b);
+        try { send(s, pull); throw new AssertionError(); } catch (IOException expected) {}
+        s.failWrite = false;
+        s.during = null;
+        send(s, pull, "a", "b");
+        s.facts.offer(a);
+        s.facts.offer(b);
+        s.failWrite = true;
+        s.during = () -> s.facts.offer(a);
+        try { send(s, pull); throw new AssertionError(); } catch (IOException expected) {}
+        s.failWrite = false;
+        s.during = null;
+        send(s, pull, "b", "a");
+        s.facts.offer(a);
+        s.failWrite = true;
+        s.during = () -> { synchronized (s) { stopSession(s, "SESSION_STOPPED"); } };
+        try { send(s, pull); throw new AssertionError(); } catch (IOException expected) {}
+        assert s.facts.take().isEmpty();
+        events.clear();
+        System.out.println("Pull/Push, pending, empty, concurrent arrival, rollback and stop passed");
+    }
+
     static void subscriptions() throws Exception {
+        eventDelivery();
         for (String mode : List.of("remove", "replace", "gone", "sent", "secure", "unverified",
                 "eof", "io", "act", "stop", "close", "write", "disconnect")) {
             System.out.println("subscription case " + mode);

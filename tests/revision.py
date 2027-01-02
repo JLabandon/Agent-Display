@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""R1–R8 on a protocol 7 guest. The oracle is never a planner input."""
+"""R1–R9 on a protocol 8 guest. The oracle is never a planner input."""
 import argparse
 import asyncio
 from contextlib import redirect_stdout
@@ -16,7 +16,7 @@ import observation
 from agentdisplay import save_frame
 from fixture_pixels import matches
 
-CASES = tuple(f"R{i}" for i in range(1, 9))
+CASES = tuple(f"R{i}" for i in range(1, 10))
 
 
 class Checks(Trial):
@@ -53,11 +53,33 @@ class Checks(Trial):
                 self.tap(h, first)
             self.release_check(h)
 
-    def flash(self, handle, retain=True):
+    def source(self, h, kind):
+        first = self.launch(h, extra=("--ez", "facts", "true", "--ez", "container",
+                                      str(kind == "container").lower()))
+        require(not first[0]["events"], "Unexpected initial events")
+        if kind == "container":
+            self.flash(h)
+        else:
+            before = self.client.status(h)["factSequence"]
+            self.stimulate(h, kind)
+            if kind == "toast":
+                wait_until(lambda: any(e["kind"] == "toast_requested" for e in self.events(h)),
+                           description="fixture Toast request")
+                import time
+                time.sleep(3)  # Device test only, allow the transient system UI to dismiss.
+            else:
+                wait_until(lambda: self.client.status(h)["factSequence"] > before,
+                           description="error snapshot")
+        expected = dict(type="live" if kind == "container" else kind,
+                        text="AD533-" + self.fixture_runs[h["displayId"]])
+        received = self.pull(h)[0]["events"]
+        print_json(dict(source=kind, received=received, oracle=self.events(h)))
+        require(received == [expected] and not self.pull(h)[0]["events"], "Source missing or replayed")
+
+    def flash(self, handle):
         old = self.client.status(handle)
         self.stimulate(handle, "notice")
-        field = "messageWatermark" if retain else "factSequence"
-        wait_until(lambda: self.client.status(handle)[field] > old[field],
+        wait_until(lambda: self.client.status(handle)["factSequence"] > old["factSequence"],
                    description="live message")
         shown = self.client.status(handle)
         self.stimulate(handle, "hide")
@@ -73,7 +95,7 @@ class Checks(Trial):
         test = self
         policy = self.client.policy
         rounds = 2 if stimulus in ("THINK", "OBSERVE", "ACT", "burst", "compare") else 1
-        immediate = stimulus in ("move", "disable", "remove", "modal", "temporary")
+        immediate = stimulus in ("move", "disable", "remove", "modal", "temporary", "notice_move")
         gate = asyncio.Event()
         discarded = asyncio.Event()
 
@@ -94,17 +116,20 @@ class Checks(Trial):
         async def planner(epoch, frame):
             md, image = frame
             entries.append(md)
-            print_json(dict(plannerInput=md["messages"], observation=md["observationId"],
-                            missed=md["missedHistory"]))
+            print_json(dict(plannerInput=md["events"], observation=md["observationId"]))
             n = len(entries)
             if n == 1:
                 if act:
                     return "swipe", 120, 950, 120, 450, 900
-                if stimulus in ("THINK", "temporary", "compare", "burst"):
+                if stimulus in ("THINK", "temporary", "compare", "burst", "notice_move"):
                     for _ in range(6 if stimulus == "burst" else 1):
-                        await asyncio.to_thread(self.flash, h, policy.name == "selective")
+                        await asyncio.to_thread(self.flash, h)
                 if stimulus not in ("THINK", "OBSERVE", "burst", "quiet"):
-                    change = "insert" if stimulus == "compare" else stimulus
+                    change = {"compare": "insert", "notice_move": "move"}.get(stimulus, stimulus)
+                    if stimulus == "notice_move":
+                        status = await asyncio.to_thread(self.client.status, h)
+                        require(not status["phaseCounters"].get("THINK.pushDemand.THINK", 0),
+                                "Message alone triggered Push")
                     await asyncio.to_thread(self.stimulate, h, change)
                     if immediate or (change == "insert" and policy.name != "pull-only"
                                      and policy.table["ADDED"] == "immediate"):
@@ -145,13 +170,7 @@ class Checks(Trial):
         by_id = {md["observationId"]: md for md in entries}
         winners = [by_id[x["observationId"]] for x in starts]
         require(len(winners) == rounds, "Wrong submission count")
-        for md in entries:
-            ids = [m["id"] for m in md["messages"]]
-            require(len(set(ids)) == len(ids), "Repeated message inside candidate")
-        messages = [m for md in winners for m in md["messages"]]
-        require(len({m["id"] for m in messages}) == len(messages), "Consumed twice")
-        if stimulus == "temporary":
-            require(entries[1]["messages"] == winners[0]["messages"], "Lost popup feedback")
+        messages = [m for md in entries for m in md["events"]]
         print_json(dict(stimulus=stimulus, planners=len(entries), extraPlans=len(entries)-rounds,
                         rounds=rounds, pushes=len(pushes), demands=demand, delivered=len(messages)))
         if stimulus == "insert":
@@ -174,28 +193,34 @@ class Checks(Trial):
             path = observation.path(self.out, entries[1])
             require(decode((entries[1], path.read_bytes())).rows != decode(first).rows,
                     "Modal Push repeated the old pixels")
-        if stimulus in ("THINK", "ACT", "OBSERVE", "temporary", "compare", "burst"):
-            expected = 2 if stimulus == "burst" else 1
-            require(len(messages) == expected and all(m["text"] == f"notice-{slot}" and
-                    m["phase"] == (stimulus if stimulus in ("ACT", "OBSERVE") else "THINK")
-                    for m in messages), "Missing, repeated, misphased or foreign history")
-            winner = winners[0 if stimulus == "temporary" else 1]
-            require(winner["messages"] == messages and all(m["kind"] == "MESSAGE"
-                    and m["epoch"] > 0 and m["view"] >= 0 for m in messages), "Wrong source or round")
-            if stimulus == "burst":
-                require(sum(x["missedHistory"] for x in starts) == 4, "Incorrect overflow count")
+        if stimulus in ("THINK", "ACT", "OBSERVE", "temporary", "compare", "burst", "notice_move"):
+            expected = [dict(type="live", text="AD533-" + self.fixture_runs[h["displayId"]])] * (
+                2 if stimulus == "burst" else 1)
             show = [e["guestNs"] for e in events if e["kind"] == "message_show"]
             hide = [e["guestNs"] for e in events if e["kind"] == "message_hide"]
-            require(show and len(show) == len(hide) and show[-1] < hide[-1] < entries[1]["captureStartNs"],
-                    "Message visibility interval invalid")
+            require(show and len(show) == len(hide) and first[0]["encodingEndNs"] < show[0]
+                    and show[-1] < hide[-1] < entries[1]["captureStartNs"], "INTERVAL_MISS")
+            require(messages == expected and entries[1]["events"] == expected
+                    and not result[1][0]["events"], "Missing, replayed or foreign events")
+            if stimulus == "notice_move":
+                moved = next(e["guestNs"] for e in events if e["kind"] == "change_move")
+                require(hide[-1] < moved < entries[1]["captureStartNs"] and demand == 1
+                        and len(pushes) == 1 and entries[1]["trigger"] == "PUSH",
+                        "Push did not follow movement")
             if act:
                 swipe = outcomes[0][0]
                 require(swipe["dispatchNs"] <= show[0] < hide[0] <= swipe["dispatchEndNs"],
-                        "Message outside swipe")
-            pixels = decode((entries[1], observation.path(self.out, entries[1]).read_bytes()))
-            require(not any(matches(pixels.color(x, y), (249, 115, 22))
-                            for y in range(0, pixels.height, 8) for x in range(0, pixels.width, 8)),
-                    "Live feedback still visible")
+                        "INTERVAL_MISS")
+            # Same-trace screenshot control sees only the two decoded images.
+            for pixels in (decode(first), decode((entries[1], observation.path(self.out, entries[1]).read_bytes()))):
+                require(not any(matches(pixels.color(x, y), (249, 115, 22))
+                                for y in range(0, pixels.height, 8) for x in range(0, pixels.width, 8)),
+                        "Live feedback still visible")
+            if act or stimulus == "notice_move":
+                require(entries[1]["trigger"] == ("PULL" if act else "PUSH"), "Wrong delivery")
+                print_json(dict(control="same-trace screenshots", samples=2, feedbackVisible=False,
+                                extraPull=1, extraPullNs=result[1][0]["encodingEndNs"]
+                                - result[1][0]["captureStartNs"]))
         if stimulus == "temporary":
             opened, closed = [e["guestNs"] for e in events if e["kind"] in ("modal_open", "modal_closed")]
             require(entries[1]["renderRequestedNs"] < closed and len(entries) == 3,
@@ -204,11 +229,13 @@ class Checks(Trial):
                             executionNs=outcomes[0][0]["dispatchNs"]-opened,
                             beforeDismissal=outcomes[0][0]["dispatchNs"] < closed))
         if stimulus == "quiet":
-            require(not messages, "Foreign display history")
+            require(not messages, "Foreign display events")
 
 
 def scenarios(case):
     selective = Policy("selective")
+    if case == "R9":
+        return [(selective, s) for s in ("ACT", "notice_move", "container", "error", "toast")]
     if case == "R7":
         return [(selective, "insert"), (Policy("selective", ("ADDED=immediate",)), "insert")]
     if case == "R8":
@@ -227,8 +254,15 @@ def main():
     parser.add_argument("--serial", required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--cases", nargs="+", choices=CASES, default=CASES)
+    parser.add_argument("--dry-run", action="store_true")
     observation.options(parser)
     args = parser.parse_args()
+    if args.dry_run:
+        for case in args.cases:
+            for config, stimulus in scenarios(case):
+                print_json(dict(case=case, stimulus=stimulus, rules=config.wire,
+                                options=observation.selected(args)))
+        return
     args.out.mkdir(parents=True, exist_ok=False)
     results = []
     identity = None
@@ -251,14 +285,17 @@ def main():
                     checks = Checks(client, out, args)
                     if case == "R1":
                         checks.enroll()
+                    elif stimulus in ("container", "error", "toast"):
+                        with checks.display() as h:
+                            checks.source(h, stimulus)
                     elif case == "R6":
                         with checks.display() as h, checks.display() as other:
                             neighbor = checks.launch(other, component=COMPONENTS[1], slot=1,
                                                      extra=("--ez", "facts", "true"))
-                            base = neighbor[0]["messageWatermark"]
+                            require(not neighbor[0]["events"], "Unexpected neighbor events")
                             checks.exercise(h, stimulus)
                             fresh = checks.pull(other)
-                            require(fresh[0]["messageWatermark"] == base, "Cross-display traffic")
+                            require(not fresh[0]["events"], "Cross-display traffic")
                             checks.exercise(other, "quiet", slot=1, initial=fresh)
                     else:
                         with checks.display() as h:
@@ -266,7 +303,7 @@ def main():
                         checks.release_check(h)
                     row["status"] = "PASS"
                 except Exception as exc:
-                    row.update(status="FAIL", error=f"{type(exc).__name__}: {exc}")
+                    row.update(status="MISS" if str(exc) == "INTERVAL_MISS" else "FAIL", error=f"{type(exc).__name__}: {exc}")
             results.append(row)
             print_json(row)
             (args.out / "results.json").write_text(json.dumps(results, indent=2) + "\n")

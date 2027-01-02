@@ -1,0 +1,103 @@
+package android.view;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+
+class WidgetCheck {
+    static final int MAX_DEPTH = 64;
+    static class JSONArray extends ArrayList<Object> {
+        JSONArray put(Object value) { add(value); return this; }
+        int length() { return size(); }
+    }
+    static class Rect { int left, top, right, bottom; String flattenToString() { return ""; } }
+    static class WindowManager {
+        static class LayoutParams { static final int FLAG_SECURE = 1; int flags; }
+    }
+    static class View {
+        static final int VISIBLE = 0, ACCESSIBILITY_LIVE_REGION_NONE = 0;
+        int live;
+        boolean visible = true;
+        final WindowManager.LayoutParams lp = new WindowManager.LayoutParams();
+        Object getAccessibilityNodeProvider() { return null; }
+        int getVisibility() { return VISIBLE; }
+        float getAlpha() { return 1; }
+        boolean isClickable() { return false; }
+        boolean isLongClickable() { return false; }
+        boolean isContextClickable() { return false; }
+        boolean hasAgentTouchListener() { return false; }
+        boolean isFocusable() { return false; }
+        boolean isEnabled() { return true; }
+        boolean getGlobalVisibleRect(Rect r) { return visible; }
+        int getAccessibilityLiveRegion() { return live; }
+        int getAccessibilityViewId() { return 1; }
+        int getId() { return 1; }
+        View getRootView() { return this; }
+        Object getLayoutParams() { return lp; }
+    }
+    static class ViewGroup extends View {
+        View child;
+        int getChildCount() { return 1; }
+        View getChildAt(int i) { return child; }
+    }
+    static class AdapterView<T> extends ViewGroup {}
+    static class SurfaceView extends View {}
+    static class TextureView extends View {}
+    static class WebView extends View {}
+    static class TextView extends View {
+        String error;
+        boolean password, transformed, readable;
+        int input;
+        Object getTransformationMethod() { return transformed ? this : null; }
+        boolean isAnyPasswordInputType() { return password; }
+        Object getEditableText() { return null; }
+        int getInputType() { return input; }
+        String getError() { return error; }
+        String getText() { assert readable; return "notice"; }
+    }
+    static class EditText extends TextView {}
+
+    // WALK
+
+    static void expect(View view, String expected) {
+        var messages = new JSONArray();
+        assert walk(view, "0", null, new Rect(), new int[]{32}, 0, new JSONArray(),
+                messages, false) == Coverage.COMPLETE;
+        assert messages.toString().equals(expected) : messages;
+    }
+
+    public static void main(String[] args) {
+        var parent = new ViewGroup();
+        var label = new TextView();
+        parent.child = label;
+        expect(parent, "[]");
+        label.live = 1;
+        label.readable = true;
+        expect(parent, "[[1, live, notice]]");
+        label.live = 0;
+        parent.live = 2;
+        expect(parent, "[[1, live, notice]]");
+        label.readable = false;
+        label.visible = false;
+        expect(parent, "[]");
+        label.visible = true;
+        label.input = 1;
+        expect(parent, "[]");
+        var input = new EditText();
+        parent.child = input;
+        expect(parent, "[]");
+        input.error = "invalid";
+        expect(parent, "[[1, error, invalid]]");
+        parent.live = 0;
+        expect(parent, "[[1, error, invalid]]");
+        input.password = true;
+        expect(parent, "[]");
+        input.password = false;
+        input.transformed = true;
+        expect(parent, "[]");
+        input.transformed = false;
+        input.lp.flags = 1;
+        expect(parent, "[]");
+        System.out.println("Live, inherited, hidden, input, error, password, transformed and secure passed");
+    }
+}

@@ -22,8 +22,8 @@ def png_fixture(width, height):
 
 
 def wire(metadata, image=b""):
-    body = json.dumps({"protocol": PROTOCOL, "encoding": "png", "observationTimeoutMs": 5000, "messageWatermark": 0, "historyEvicted": 0,
-                       "history": [], "factSequence": 0, **metadata}).encode()
+    body = json.dumps({"protocol": PROTOCOL, "encoding": "png", "observationTimeoutMs": 5000,
+                       "events": [], "factSequence": 0, **metadata}).encode()
     return struct.pack(">II", len(body), len(image)) + body + image
 
 
@@ -44,8 +44,21 @@ class Transport(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_frame(io.BytesIO(struct.pack(">II", 2**20, 0)))
 
+    def test_events(self):
+        image = png_fixture(32, 32)
+        def read(events):
+            return read_frame(io.BytesIO(wire(dict(width=32, height=32, events=events,
+                                                    captureStatus="CAPTURED"), image)))[0]["events"]
+        good = [dict(type=t, text="😀"*48) for t in ("live", "error", "toast")]
+        self.assertEqual(read(good), good)
+        for bad in (None, {}, [None], good*11, [dict(type="live", text="", extra=1)],
+                    [dict(type="live", text="😀"*49)], [dict(type="input", text="x")],
+                    [dict(type="live", text="")], [dict(type="error", text=1)]):
+            with self.assertRaises(ValueError):
+                read(bad)
+
     def test_reject_earlier_frame_protocols(self):
-        for protocol in (1, 2, 3, 4, 5, 6):
+        for protocol in (1, 2, 3, 4, 5, 6, 7):
             with self.subTest(protocol=protocol):
                 with self.assertRaisesRegex(ValueError, "Unsupported AgentDisplay protocol"):
                     read_frame(io.BytesIO(wire({"protocol": protocol, "type": "READY"})))
@@ -102,8 +115,8 @@ class ProtocolSix(unittest.TestCase):
                 self.calls.append(argv)
                 op = argv[4]
                 if op == "help":
-                    return b"protocol=7"
-                scope = dict(protocol=7, encoding="png", observationTimeoutMs=5000, generation="00000000-0000-4000-8000-000000000001", displayId=3)
+                    return b"protocol=8"
+                scope = dict(protocol=8, encoding="png", observationTimeoutMs=5000, generation="00000000-0000-4000-8000-000000000001", displayId=3)
                 if op == "create":
                     return json.dumps(dict(scope, ownerToken=scope["generation"], rules=argv[-2],
                                            capacity=int(argv[-1]), phaseSeq=1)).encode()

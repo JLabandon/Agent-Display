@@ -1,9 +1,9 @@
 diff --git a/core/java/android/view/AgentDisplayViewPolicy.java b/core/java/android/view/AgentDisplayViewPolicy.java
 new file mode 100644
-index 00000000..001cc3c0
+index 00000000..0387216e
 --- /dev/null
 +++ b/core/java/android/view/AgentDisplayViewPolicy.java
-@@ -0,0 +1,45 @@
+@@ -0,0 +1,52 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -23,6 +23,13 @@ index 00000000..001cc3c0
 +
 +/** View-side eligibility and the one-shot completion shared by draw and timeout. */
 +final class AgentDisplayViewPolicy {
++    static String shortText(CharSequence text) {
++        if (text == null || text.length() == 0) return "";
++        int end = Math.min(96, text.length());
++        if (Character.isHighSurrogate(text.charAt(end - 1))) end--;
++        return text.subSequence(0, end).toString();
++    }
++
 +    static boolean retain(boolean live, boolean editable, boolean input, boolean transformed,
 +            boolean secure) {
 +        return live && !editable && !input && !transformed && !secure;
@@ -51,10 +58,10 @@ index 00000000..001cc3c0
 +}
 diff --git a/core/java/android/view/AgentDisplayViewState.java b/core/java/android/view/AgentDisplayViewState.java
 new file mode 100644
-index 00000000..be60a2a7
+index 00000000..8421f8d1
 --- /dev/null
 +++ b/core/java/android/view/AgentDisplayViewState.java
-@@ -0,0 +1,171 @@
+@@ -0,0 +1,176 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -154,7 +161,7 @@ index 00000000..be60a2a7
 +            final JSONArray targets = new JSONArray();
 +            final JSONArray messages = new JSONArray();
 +            final Coverage coverage = walk(root, "0", digest, new Rect(),
-+                    new int[] {MAX_NODES}, 0, targets, messages);
++                    new int[] {MAX_NODES}, 0, targets, messages, false);
 +            if (coverage != Coverage.COMPLETE) return coverage.name();
 +            final String hash = "WIDGET:" + com.android.internal.util.HexDump.toHexString(digest.digest());
 +            final String data = new JSONArray().put(hash).put(targets).put(messages).toString();
@@ -167,7 +174,7 @@ index 00000000..be60a2a7
 +    private enum Coverage { COMPLETE, UNSUPPORTED, UNKNOWN }
 +
 +    private static Coverage walk(View view, String path, MessageDigest digest, Rect rect,
-+            int[] budget, int depth, JSONArray targets, JSONArray messages) {
++            int[] budget, int depth, JSONArray targets, JSONArray messages, boolean parentLive) {
 +        if (--budget[0] < 0 || depth >= MAX_DEPTH) return Coverage.UNKNOWN;
 +        if (view instanceof SurfaceView || view instanceof TextureView || view instanceof WebView
 +                || view.getAccessibilityNodeProvider() != null) {
@@ -184,22 +191,27 @@ index 00000000..be60a2a7
 +                if (cls.getName().endsWith("RecyclerView")) return Coverage.UNSUPPORTED;
 +            }
 +        }
-+        if (view instanceof TextView label
-+                && AgentDisplayViewPolicy.retain(
-+                        view.getAccessibilityLiveRegion() != View.ACCESSIBILITY_LIVE_REGION_NONE,
++        final boolean live = parentLive
++                || view.getAccessibilityLiveRegion() != View.ACCESSIBILITY_LIVE_REGION_NONE;
++        if (view instanceof TextView label && label.getTransformationMethod() == null
++                && !label.isAnyPasswordInputType()
++                && !(view.getRootView().getLayoutParams() instanceof WindowManager.LayoutParams lp
++                        && (lp.flags & WindowManager.LayoutParams.FLAG_SECURE) != 0)) {
++            final CharSequence error = label.getError();
++            final boolean hasError = error != null && error.length() != 0;
++            if ((hasError || live) && view.getGlobalVisibleRect(rect)) {
++                CharSequence text = error;
++                if (!hasError && AgentDisplayViewPolicy.retain(live,
 +                        label instanceof android.widget.EditText || label.getEditableText() != null,
-+                        label.getInputType() != android.text.InputType.TYPE_NULL,
-+                        label.getTransformationMethod() != null,
-+                        (view.getRootView().getLayoutParams() instanceof WindowManager.LayoutParams lp
-+                                && (lp.flags & WindowManager.LayoutParams.FLAG_SECURE) != 0))
-+                && view.getGlobalVisibleRect(rect)) {
-+            final CharSequence text = label.getText();
-+            if (text != null && text.length() > 0) {
-+                if (messages.length() >= 16) return Coverage.UNKNOWN;
-+                int end = Math.min(96, text.length());
-+                if (Character.isHighSurrogate(text.charAt(end - 1))) end--;
-+                if (end > 0) messages.put(new JSONArray().put(view.getAccessibilityViewId())
-+                        .put(text.subSequence(0, end).toString()));
++                        label.getInputType() != android.text.InputType.TYPE_NULL, false, false)) {
++                    text = label.getText();
++                }
++                final String value = AgentDisplayViewPolicy.shortText(text);
++                if (!value.isEmpty()) {
++                    if (messages.length() >= 16) return Coverage.UNKNOWN;
++                    messages.put(new JSONArray().put(view.getAccessibilityViewId())
++                            .put(hasError ? "error" : "live").put(value));
++                }
 +            }
 +        }
 +        if (actionable && view.getGlobalVisibleRect(rect)) {
@@ -219,7 +231,7 @@ index 00000000..be60a2a7
 +        if (view instanceof ViewGroup group) {
 +            for (int i = 0; i < group.getChildCount(); i++) {
 +                final Coverage child = walk(group.getChildAt(i), path + "." + i,
-+                        digest, rect, budget, depth + 1, targets, messages);
++                        digest, rect, budget, depth + 1, targets, messages, live);
 +                if (child != Coverage.COMPLETE) return child;
 +            }
 +        }
@@ -1246,10 +1258,10 @@ index 00000000..d92c77b0
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayEvents.java b/services/core/java/com/android/server/display/AgentDisplayEvents.java
 new file mode 100644
-index 00000000..cd5214a2
+index 00000000..50bfdcb5
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayEvents.java
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,31 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -1276,16 +1288,17 @@ index 00000000..cd5214a2
 +/** Internal, non-blocking input for the interaction monitor. */
 +public interface AgentDisplayEvents {
 +    boolean tracks(int displayId);
++    void toast(int displayId, int uid, CharSequence text);
 +    void windows(int displayId, List<AgentWindow> windows, long sourceNs);
 +    void widget(int displayId, IBinder window, long epoch, long sequence,
 +            String structure, long sourceNs);
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayFacts.java b/services/core/java/com/android/server/display/AgentDisplayFacts.java
 new file mode 100644
-index 00000000..39176398
+index 00000000..b48c87b1
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayFacts.java
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,129 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -1308,16 +1321,16 @@ index 00000000..39176398
 +import java.util.List;
 +import java.util.Map;
 +
-+/** Immutable input samples and an independent, replayable history per display. */
++/** Immutable input samples and pending session events guarded by the session monitor. */
 +final class AgentDisplayFacts {
-+    enum Kind { BLOCKED, LOST, MOVED, ADDED, MESSAGE, NONE }
++    enum Kind { BLOCKED, LOST, MOVED, ADDED, RESERVED, NONE }
 +    record Target(int id, int actions, int l, int t, int r, int b) {
 +        boolean contains(int x, int y) { return x >= l && y >= t && x < r && y < b; }
 +    }
 +    interface Touch { boolean accepts(int x, int y); }
 +    record Layer(long epoch, int x, int y, Touch touch, Map<Integer, Target> targets) {}
 +    record Hit(long epoch, int id, int actions) {}
-+    record Item(long id, long timeNs, long epoch, int view, String phase, Kind kind, String text) {}
++    record Event(String type, String text) {}
 +
 +    static Hit hit(List<Layer> layers, int x, int y) {
 +        for (Layer layer : layers) {
@@ -1383,9 +1396,7 @@ index 00000000..39176398
 +
 +    final String rules;
 +    final int capacity;
-+    final ArrayDeque<Item> history = new ArrayDeque<>();
-+    long watermark;
-+    long evicted;
++    private ArrayDeque<Event> pending = new ArrayDeque<>();
 +    long sequence;
 +    String last = "";
 +
@@ -1399,14 +1410,23 @@ index 00000000..39176398
 +
 +    boolean immediate(Kind kind) { return rules.charAt(1 + kind.ordinal()) == '2'; }
 +
-+    void retain(long timeNs, long epoch, int view, String phase, Kind kind, String text) {
-+        if (rules.charAt(1 + kind.ordinal()) == '0') return;
-+        if (history.size() == capacity) {
-+            history.removeFirst();
-+            evicted++;
-+        }
-+        history.addLast(new Item(++watermark, timeNs, epoch, view, phase, kind, text));
++    void offer(Event event) {
++        if (event.text().isEmpty()) return;
++        if (pending.size() == capacity) pending.removeFirst();
++        pending.addLast(event);
 +    }
++
++    ArrayDeque<Event> take() {
++        final var batch = pending;
++        pending = new ArrayDeque<>();
++        return batch;
++    }
++
++    void restore(ArrayDeque<Event> batch) {
++        while (!batch.isEmpty() && pending.size() < capacity) pending.addFirst(batch.removeLast());
++    }
++
++    void clear() { pending.clear(); }
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayOptions.java b/services/core/java/com/android/server/display/AgentDisplayOptions.java
 new file mode 100644
@@ -1620,10 +1640,10 @@ index 00000000..41f61729
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayService.java b/services/core/java/com/android/server/display/AgentDisplayService.java
 new file mode 100644
-index 00000000..94d2499b
+index 00000000..43cca57c
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayService.java
-@@ -0,0 +1,1730 @@
+@@ -0,0 +1,1772 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -1719,7 +1739,7 @@ index 00000000..94d2499b
 +    private static final int MAX_DISPLAYS = 4;
 +    private static final int MAX_WINDOWS = 16;
 +    private static final int LEASE_MS = 300_000;
-+    private static final int PROTOCOL = 7;
++    private static final int PROTOCOL = 8;
 +    private static final int WRITE_TIMEOUT_MS = 5000;
 +    private static final int STREAM_POLL_MS = 250;
 +    private static final String TAG = "AgentDisplay";
@@ -1776,7 +1796,7 @@ index 00000000..94d2499b
 +        String stopReason = "";
 +        boolean pullReserved;
 +        final Map<IBinder, AgentDisplayWindowEpoch> widgets = new HashMap<>();
-+        List<AgentWindow> windows = List.of();
++        volatile List<AgentWindow> windows = List.of();
 +        String config;
 +        boolean sourceOverflow;
 +        long lastSourceNs;
@@ -1843,6 +1863,28 @@ index 00000000..94d2499b
 +        phaseEvidence(session, "confirmed", null);
 +        if (!session.phase.pushAllowed()) phaseEvidence(session, "pushSuppressed", null);
 +        session.notifyAll();
++    }
++
++    @Override
++    public void toast(int displayId, int uid, CharSequence text) {
++        // Called under the toast lock. Snapshot identity only, never enter the session here.
++        final Session session = mTracked.get(displayId);
++        if (session == null || displayId <= 0 || !UserHandle.isApp(uid)
++                || UserHandle.getUserId(uid) != session.user) return;
++        final var windows = session.windows;
++        if (windows.size() != 1 || windows.get(0).ownerUid() != uid || windows.get(0).secure()) return;
++        int end = Math.min(text.length(), 96);
++        if (end > 0 && Character.isHighSurrogate(text.charAt(end - 1))) end--;
++        if (end == 0) return;
++        final String value = text.subSequence(0, end).toString();
++        BackgroundThread.getHandler().post(() -> {
++            synchronized (session) {
++                if (session.closed || session.phase.stopped() || session.sourceOverflow
++                        || mTracked.get(displayId) != session || session.windows != windows
++                        || !session.widgets.containsKey(windowKey(windows.get(0)))) return;
++                session.facts.offer(new AgentDisplayFacts.Event("toast", value));
++            }
++        });
 +    }
 +
 +    void displayChanged(int displayId, DisplayInfo info) {
@@ -1971,19 +2013,8 @@ index 00000000..94d2499b
 +        return List.copyOf(result);
 +    }
 +
-+    private static void factFields(Session session, JSONObject out, boolean include) throws Exception {
-+        final var facts = session.facts;
-+        out.put("factSequence", facts.sequence).put("lastFacts", facts.last)
-+                .put("messageWatermark", facts.watermark)
-+                .put("historyEvicted", facts.evicted);
-+        if (!include) return;
-+        final JSONArray history = new JSONArray();
-+        for (var item : facts.history) {
-+            history.put(new JSONObject().put("id", item.id()).put("timeNs", item.timeNs())
-+                    .put("epoch", item.epoch()).put("view", item.view()).put("phase", item.phase())
-+                    .put("kind", item.kind().name()).put("text", item.text()));
-+        }
-+        out.put("history", history);
++    private static void factFields(Session session, JSONObject out) throws Exception {
++        out.put("factSequence", session.facts.sequence).put("lastFacts", session.facts.last);
 +    }
 +
 +    private static void publishFacts(Session session, EnumSet<Kind> kinds) {
@@ -1994,7 +2025,7 @@ index 00000000..94d2499b
 +        if (kinds.stream().anyMatch(facts::immediate)) invalidate(session);
 +    }
 +
-+    private record Payload(String digest, Map<Integer, Target> targets, Map<Integer, String> messages) {}
++    private record Payload(String digest, Map<Integer, Target> targets, Map<Integer, AgentDisplayFacts.Event> messages) {}
 +
 +    private static Payload decodeWidget(String data) {
 +        if (AgentDisplayWindowEpoch.UNSUPPORTED.equals(data)) {
@@ -2029,11 +2060,14 @@ index 00000000..94d2499b
 +                    throw new IllegalArgumentException();
 +                }
 +            }
-+            final Map<Integer, String> messages = new java.util.LinkedHashMap<>();
++            final Map<Integer, AgentDisplayFacts.Event> messages = new java.util.LinkedHashMap<>();
 +            for (int i = 0; i < labels.length(); i++) {
 +                final JSONArray a = labels.getJSONArray(i);
-+                final String text = a.getString(1);
-+                if (text.length() > 96 || messages.put(a.getInt(0), text) != null) {
++                final String type = a.getString(1);
++                final String text = a.getString(2);
++                if (a.length() != 3 || !(type.equals("live") || type.equals("error"))
++                        || text.isEmpty() || text.length() > 96
++                        || messages.put(a.getInt(0), new AgentDisplayFacts.Event(type, text)) != null) {
 +                    throw new IllegalArgumentException();
 +                }
 +            }
@@ -2065,8 +2099,7 @@ index 00000000..94d2499b
 +            source.targets = payload.targets;
 +            final var kinds = !pending && geometryChanged ? AgentDisplayFacts.compare(old, layers(session))
 +                    : EnumSet.noneOf(Kind.class);
-+            if (source.updateMessages(payload.messages, session.facts, SystemClock.elapsedRealtimeNanos(),
-+                    session.phase.stage().name())) kinds.add(Kind.MESSAGE);
++            source.updateMessages(payload.messages, session.facts);
 +            publishFacts(session, kinds);
 +            session.lastSourceNs = sourceNs;
 +            session.widgetCallbacks++;
@@ -2451,7 +2484,7 @@ index 00000000..94d2499b
 +                    : !session.suspend ? "ALWAYS_DRAW" : suspended ? "IDLE_POLICY" : "POLICY_MISMATCH");
 +            result.put("activeDemands", session.demand.activeId() == null ? 0 : 1);
 +            result.put("activeDemandId", session.demand.activeId());
-+            factFields(session, result, false);
++            factFields(session, result);
 +            result.put("windowCoverage", supported(session) ? "NATIVE_VIEW" : "UNKNOWN_OR_PARTIAL");
 +            final JSONArray epochs = new JSONArray();
 +            final JSONArray enrollment = new JSONArray();
@@ -2540,7 +2573,7 @@ index 00000000..94d2499b
 +        session.stopReason = reason;
 +        final String message = logScope(session, session.phase.seq()) + " stopped=" + reason;
 +        session.phase.stop();
-+        session.facts.history.clear();
++        session.facts.clear();
 +        session.widgets.values().forEach(AgentDisplayWindowEpoch::retire);
 +        session.notifyAll();
 +        BackgroundThread.getHandler().post(() -> Slog.i(TAG, message));
@@ -2764,7 +2797,7 @@ index 00000000..94d2499b
 +                        supported(session) ? "NATIVE_VIEW" : "UNKNOWN_OR_PARTIAL");
 +                if (!ticket.push()) session.latest = id;
 +                session.lastError = "";
-+                factFields(session, metadata, true);
++                factFields(session, metadata);
 +            }
 +            return new Delivery(metadata, captured.image);
 +        } catch (Exception e) {
@@ -2956,20 +2989,42 @@ index 00000000..94d2499b
 +
 +    private static void markDelivery(Session session, AgentDisplayPhase.Ticket ticket,
 +            Delivery delivery, FileDescriptor out, Budget deadline) throws Exception {
++        // The producer unlocks before writing. Serialize a late Push against a new Pull.
++        synchronized (session.facts) {
++            deliver(session, ticket, delivery, out, deadline);
++        }
++    }
++
++    private static void deliver(Session session, AgentDisplayPhase.Ticket ticket,
++            Delivery delivery, FileDescriptor out, Budget deadline) throws Exception {
++        final java.util.ArrayDeque<AgentDisplayFacts.Event> batch;
 +        synchronized (session) {
 +            checkPhase(session, ticket);
 +            if (ticket.push() && session.phase.pending() && delivery.image.length != 0) return;
 +            deadline.left("deliver");
 +            phaseEvidence(session, "writeStarted", ticket);
++            batch = delivery.image.length == 0 ? null : session.facts.take();
 +        }
 +        Trace.traceBegin(Trace.TRACE_TAG_WINDOW_MANAGER, "AgentDisplay#write");
 +        try {
-+            write(session, out, delivery);
++            if (batch != null) {
++                final JSONArray events = new JSONArray();
++                for (var event : batch) {
++                    events.put(new JSONObject().put("type", event.type()).put("text", event.text()));
++                }
++                delivery.metadata.put("events", events);
++            }
++            write(session, out, delivery, batch);
 +            deadline.event("written", delivery.image.length);
 +        } catch (Exception e) {
 +            deadline.event("writeFailed", 0);
 +            throw e;
 +        } finally {
++            if (batch != null && !batch.isEmpty()) {
++                synchronized (session) {
++                    if (!session.closed && !session.phase.stopped()) session.facts.restore(batch);
++                }
++            }
 +            Trace.traceEnd(Trace.TRACE_TAG_WINDOW_MANAGER);
 +        }
 +        synchronized (session) {
@@ -3310,6 +3365,11 @@ index 00000000..94d2499b
 +
 +    private static void write(Session session, FileDescriptor out, Delivery delivery)
 +            throws Exception {
++        write(session, out, delivery, null);
++    }
++
++    private static void write(Session session, FileDescriptor out, Delivery delivery,
++            java.util.ArrayDeque<AgentDisplayFacts.Event> batch) throws Exception {
 +        delivery.metadata.put("deliveryStartNs", SystemClock.elapsedRealtimeNanos());
 +        final byte[] metadata = delivery.metadata.toString().getBytes(StandardCharsets.UTF_8);
 +        final byte[] header = ByteBuffer.allocate(8).putInt(metadata.length)
@@ -3321,6 +3381,8 @@ index 00000000..94d2499b
 +            writeBytes(session, out, header, limit);
 +            writeBytes(session, out, metadata, limit);
 +            writeBytes(session, out, delivery.image, limit);
++            // Only the detached batch. A later descriptor cleanup error cannot undo delivery.
++            if (batch != null) batch.clear();
 +        } finally {
 +            Os.fcntlInt(out, OsConstants.F_SETFL, flags);
 +        }
@@ -3356,10 +3418,10 @@ index 00000000..94d2499b
 +}
 diff --git a/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java b/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java
 new file mode 100644
-index 00000000..cc3b9f7a
+index 00000000..8da895bb
 --- /dev/null
 +++ b/services/core/java/com/android/server/display/AgentDisplayWindowEpoch.java
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,88 @@
 +/*
 + * Copyright (C) 2026 The Android Open Source Project
 + *
@@ -3395,7 +3457,7 @@ index 00000000..cc3b9f7a
 +    }
 +
 +    java.util.Map<Integer, AgentDisplayFacts.Target> targets = java.util.Map.of();
-+    java.util.Map<Integer, String> messages = java.util.Map.of();
++    java.util.Map<Integer, AgentDisplayFacts.Event> messages = java.util.Map.of();
 +    final long epoch;
 +    private long mSequence;
 +    private String mDigest;
@@ -3408,18 +3470,12 @@ index 00000000..cc3b9f7a
 +        targets = java.util.Map.of();
 +    }
 +
-+    boolean updateMessages(java.util.Map<Integer, String> next, AgentDisplayFacts facts,
-+            long now, String phase) {
-+        if (mRetired) return false;
-+        boolean added = false;
++    void updateMessages(java.util.Map<Integer, AgentDisplayFacts.Event> next, AgentDisplayFacts facts) {
++        if (mRetired) return;
 +        for (var entry : next.entrySet()) {
-+            if (entry.getValue().equals(messages.get(entry.getKey()))) continue;
-+            facts.retain(now, epoch, entry.getKey(), phase, AgentDisplayFacts.Kind.MESSAGE,
-+                    entry.getValue());
-+            added = true;
++            if (!entry.getValue().equals(messages.get(entry.getKey()))) facts.offer(entry.getValue());
 +        }
 +        messages = next;
-+        return added;
 +    }
 +
 +    String state() {
@@ -3628,6 +3684,20 @@ index 5aeb238f..f579ceca 100644
  
          // Set the color mode and allowed display mode.
          if (device == mPrimaryDisplayDevice) {
+diff --git a/services/core/java/com/android/server/notification/toast/TextToastRecord.java b/services/core/java/com/android/server/notification/toast/TextToastRecord.java
+index 559798a3..f29a2742 100644
+--- a/services/core/java/com/android/server/notification/toast/TextToastRecord.java
++++ b/services/core/java/com/android/server/notification/toast/TextToastRecord.java
+@@ -64,6 +64,9 @@ public class TextToastRecord extends ToastRecord {
+         }
+         mStatusBar.showToast(uid, pkg, token, text, windowToken, getDuration(), mCallback,
+                 displayId);
++        final var events = com.android.server.LocalServices.getService(
++                com.android.server.display.AgentDisplayEvents.class);
++        if (events != null) events.toast(displayId, uid, text);
+         return true;
+     }
+ 
 diff --git a/services/core/java/com/android/server/wm/InputMonitor.java b/services/core/java/com/android/server/wm/InputMonitor.java
 index 2dcdc020..30437c80 100644
 --- a/services/core/java/com/android/server/wm/InputMonitor.java

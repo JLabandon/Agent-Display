@@ -12,6 +12,8 @@ class EnrollmentCheck {
     static final int MAX_WINDOWS = 16;
     static class Session {
         String stopReason = "", lastError;
+        Runnable during;
+        List<String> last;
         boolean disconnect, failWrite;
         final List<String> ids = new ArrayList<>(), writes = new ArrayList<>();
         final AgentDisplayPhase phase = new AgentDisplayPhase();
@@ -22,22 +24,40 @@ class EnrollmentCheck {
         List<AgentWindow> windows = List.of();
         long sourceCallbacks, widgetCallbacks, lastSourceNs;
         boolean sourceOverflow, closed, committedMode = true;
-        int logicalId = 1, observationTimeoutMs = 15000;
+        int user, logicalId = 1, observationTimeoutMs = 15000;
     }
     final Session s = new Session();
-    final Map<Integer, Session> mTracked = Map.of(1, s);
+    final Map<Integer, Session> mTracked = new HashMap<>(Map.of(1, s));
     final AtomicLong mNextWindowEpoch = new AtomicLong();
     final Executor mEnroll = work -> {}; // Hold all watch work until the test injects it.
     record Enrollment(AgentWindow window, AgentDisplayWindowEpoch source) {}
-    record Payload(String digest, Map<Integer, Target> targets, Map<Integer, String> messages) {}
-    record AgentWindow(IBinder client, boolean secure) {}
+    record Payload(String digest, Map<Integer, Target> targets, Map<Integer, AgentDisplayFacts.Event> messages) {}
+    record AgentWindow(IBinder client, boolean secure) {
+        int left() { return 0; }
+        int top() { return 0; }
+        boolean accepts(int x, int y) { return true; }
+        int ownerUid() { return 10101; }
+    }
+    static class UserHandle {
+        static boolean isApp(int uid) { return uid >= 10000; }
+        static int getUserId(int uid) { return uid / 100000; }
+    }
     final AgentWindow a = new AgentWindow(new IBinder(), false);
     final AgentWindow b = new AgentWindow(new IBinder(), false);
     static IBinder windowKey(AgentWindow w) { return w.client(); }
     static boolean permittedWindow(Session s, AgentWindow w) { return !w.secure(); }
-    static List<Layer> layers(Session s) { return List.of(); }
-    static Payload decodeWidget(String digest) { return new Payload(digest, Map.of(), Map.of()); }
-    static void publishFacts(Session s, EnumSet<Kind> kinds) { assert kinds.isEmpty(); }
+    static Payload decodeWidget(String digest) {
+        boolean moved = digest.equals("moved");
+        if (moved || digest.equals("target")) {
+            int x = moved ? 100 : 0;
+            return new Payload("WIDGET:" + "A".repeat(64), Map.of(1, new Target(1, 1, x, 0, x+20, 20)),
+                    moved ? Map.of(1, new Event("live", "changed")) : Map.of());
+        }
+        return digest.equals("live")
+                ? new Payload("UNKNOWN", Map.of(), Map.of(1, new Event("live", "brief")))
+                : new Payload(digest, Map.of(), Map.of());
+    }
+    static void invalidate(Session s) { s.phase.invalidate(); }
     static void sourceOverflow(Session s) { throw new AssertionError("overflow"); }
     void updateEnrollment(Session s, List<Enrollment> added, List<Enrollment> removed) {}
     static class Trace {

@@ -80,7 +80,7 @@ public class Workload extends Activity {
         if (feedback != null && getIntent().getBooleanExtra("act_message", false)
                 && event.getActionMasked() == MotionEvent.ACTION_DOWN) {
             getIntent().removeExtra("act_message");
-            feedback("notice-" + slot);
+            feedback("AD533-" + fixtureRun);
             handler.postDelayed(() -> feedback(""), 240);
         }
         return super.dispatchTouchEvent(event);
@@ -200,9 +200,15 @@ public class Workload extends Activity {
         }
         if (getIntent().getBooleanExtra("facts", false)) {
             feedback = new android.widget.TextView(this);
-            feedback.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            FrameLayout banner = new FrameLayout(this);
+            if (getIntent().getBooleanExtra("container", false)) {
+                banner.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE);
+            } else {
+                feedback.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+            }
             feedback.setTextColor(Color.BLACK);
-            root.addView(feedback, new FrameLayout.LayoutParams(400, 100, Gravity.BOTTOM));
+            banner.addView(feedback, new FrameLayout.LayoutParams(400, 100));
+            root.addView(banner, new FrameLayout.LayoutParams(400, 100, Gravity.BOTTOM));
             alternative = new View(this);
             alternative.setVisibility(View.GONE);
             alternative.setBackgroundColor(Color.rgb(34, 168, 84));
@@ -252,7 +258,16 @@ public class Workload extends Activity {
     private void change(String kind) {
         changed = !changed;
         switch (kind) {
-            case "notice": feedback("notice-" + slot); return;
+            case "notice": feedback("AD533-" + fixtureRun); return;
+            case "error":
+                feedback.setError("AD533-" + fixtureRun);
+                advance("error_set", 1);
+                return;
+            case "toast":
+                android.widget.Toast.makeText(this, "AD533-" + fixtureRun,
+                        android.widget.Toast.LENGTH_SHORT).show();
+                event("toast_requested", 1);
+                return;
             case "hide": feedback(""); return;
             case "modal": overlay(false, false); return;
             case "temporary": overlay(false, true); return;

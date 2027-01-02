@@ -1,4 +1,4 @@
-"""Protocol 7 tests. Pillow generates host examples only."""
+"""Protocol 8 tests. Pillow generates host examples only."""
 import argparse
 import asyncio
 import io
@@ -21,7 +21,7 @@ except ImportError:
 
 
 def header(**values):
-    return dict({"protocol": 7, "displayId": 3, "generation": "a", "observationId": "1",
+    return dict({"protocol": 8, "displayId": 3, "generation": "a", "observationId": "1",
                  "width": 1, "height": 1, "trigger": "PUSH", "captureStatus": "CAPTURED",
                  "encoding": "rgba8888", "observationTimeoutMs": 10000}, **values)
 
@@ -59,10 +59,10 @@ class Configuration(unittest.TestCase):
             for opts in ([], ["--encoding", "rgba8888"], ["--observation-timeout-ms", "10000"],
                          ["--observation-timeout-ms", "10000", "--encoding", "webp_lossless"]):
                 args = parser.parse_args(opts)
-                reply = dict(protocol=7, encoding=args.encoding, rules=c.policy.wire,
+                reply = dict(protocol=8, encoding=args.encoding, rules=c.policy.wire,
                              capacity=c.policy.capacity, observationTimeoutMs=args.observation_timeout_ms)
                 mode = "committed" if hz is None else None
-                with patch.object(c, "run", side_effect=[b"protocol=7", json.dumps(reply)]) as run:
+                with patch.object(c, "run", side_effect=[b"protocol=8", json.dumps(reply)]) as run:
                     c.create(control_hz=hz, suspend=hz is None, mode=mode, **observation.selected(args))
                     argv = list(run.call_args.args)
                     self.assertEqual(argv[4], "create" if hz is None else "control")
@@ -104,7 +104,7 @@ class Configuration(unittest.TestCase):
 
     def test_guest_contract(self):
         source = (Path(__file__).parents[1]/"patches/frameworks-base.patch").read_text()
-        for token in ("PROTOCOL = 7", "pull GEN REQ PHASE [AFTER]", "postAtTime(timeout, reply.deadlineUptimeMs)",
+        for token in ("PROTOCOL = 8", "pull GEN REQ PHASE [AFTER]", "postAtTime(timeout, reply.deadlineUptimeMs)",
                       "WRITE_TIMEOUT_MS = 5000", 'deadline.left("deliver")', 'deadline.left("sfWait")',
                       'deadline.left("queue")', 'deadline.left("window")', 'deadline.left("encoded")',
                       "Bitmap.CompressFormat.WEBP_LOSSLESS", "webp ? 50 : 100"):

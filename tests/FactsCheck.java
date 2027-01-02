@@ -33,21 +33,26 @@ public class FactsCheck {
         check(compare(old, List.of(new Layer(2, 0, 0, (x,y) -> false, Map.of()), base)).isEmpty());
         var ring = new AgentDisplayFacts("0222110", 2);
         var second = new AgentDisplayFacts("0222110", 2);
-        check(ring.immediate(Kind.LOST) && !ring.immediate(Kind.MESSAGE));
-        for (int i = 1; i <= 3; i++) ring.retain(i, 1, 7, "ACT", Kind.MESSAGE, "x");
-        check(ring.watermark == 3 && ring.evicted == 1 && ring.history.getFirst().id() == 2);
-        check(second.watermark == 0 && second.history.isEmpty());
+        check(ring.immediate(Kind.LOST) && !ring.immediate(Kind.RESERVED));
+        var a1 = new Event("live", "a");
+        var b1 = new Event("error", "a");
+        var c = new Event("live", "c");
+        ring.offer(a1);
+        ring.offer(b1);
+        ring.offer(c);
+        check(List.copyOf(ring.take()).equals(List.of(b1, c)));
+        check(second.take().isEmpty());
         var live = new AgentDisplayWindowEpoch(3);
-        var text = Map.of(4, "feedback");
-        for (String stage : List.of("THINK", "ACT", "OBSERVE")) {
-            check(live.updateMessages(text, second, 1, stage));
-            check(!live.updateMessages(text, second, 2, stage));
-            check(!live.updateMessages(Map.of(), second, 3, stage));
-            check(second.history.getLast().phase().equals(stage));
-        }
+        live.updateMessages(Map.of(4, a1), second);
+        live.updateMessages(Map.of(4, a1), second);
+        live.updateMessages(Map.of(4, b1), second);
+        check(List.copyOf(second.take()).equals(List.of(a1, b1)));
+        live.updateMessages(Map.of(4, b1), second);
+        live.updateMessages(Map.of(), second);
+        live.updateMessages(Map.of(4, b1), second);
         live.retire();
-        check(!live.updateMessages(text, second, 4, "THINK"));
-        check(second.watermark == 3 && second.evicted == 1);
-        System.out.println("Classification and message tail passed");
+        live.updateMessages(Map.of(4, c), second);
+        check(List.copyOf(second.take()).equals(List.of(b1)));
+        System.out.println("Classification, bounded events, deduplication and retirement passed");
     }
 }

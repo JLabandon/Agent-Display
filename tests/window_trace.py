@@ -1,4 +1,4 @@
-"""Join one session's protocol-7 requests to Perfetto slices and SF transactions."""
+"""Join one session's protocol-8 requests to Perfetto slices and SF transactions."""
 import argparse
 import csv
 import json

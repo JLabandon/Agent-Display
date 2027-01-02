@@ -15,8 +15,10 @@ def section(start, stop):
 
 
 methods = ''.join([
+    section('    public void toast(', '    void displayChanged('),
+    section('    private static void publishFacts(', '    private record Payload('),
     section('    private void updateWindows(', '    private static void sourceOverflow('),
-    section('    private static void watchResult(', '    private static List<Layer> layers('),
+    section('    private static void watchResult(', '    private static void factFields('),
     section('    public void widget(', '    private static ThreadPoolExecutor shellPool('),
     section('    private static void stopSession(', '    private static boolean supported('),
     section('    private static boolean supported(', '    private static String watchWindow('),

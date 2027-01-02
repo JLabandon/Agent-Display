@@ -19,7 +19,7 @@ import policy
 import observation
 from observation import PNG, MAX_IMAGE
 
-PROTOCOL = 7
+PROTOCOL = 8
 MAX_META = 64 * 1024
 COMPONENT = re.compile(r"[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+\Z")
 IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
@@ -55,8 +55,15 @@ def decode_frame(metadata_bytes, image):
             raise ValueError("Unexpected image on control packet")
         if metadata.get("captureStatus") != "CAPTURED":
             raise ValueError("Missing successful capture status")
-        if not {"history", "messageWatermark", "historyEvicted", "factSequence"} <= metadata.keys():
-            raise ValueError("Protocol 7 history missing")
+        events = metadata.get("events")
+        if "factSequence" not in metadata or not isinstance(events, list) or len(events) > 32:
+            raise ValueError("Invalid protocol 8 events")
+        for item in events:
+            if (not isinstance(item, dict) or item.keys() != {"type", "text"}
+                    or item["type"] not in ("live", "error", "toast")
+                    or not isinstance(item["text"], str)
+                    or not 0 < len(item["text"].encode("utf-16-le")) <= 192):
+                raise ValueError("Invalid protocol 8 event")
         observation.check_image(metadata, image)
     elif metadata.get("captureStatus") == "CAPTURED" or (
             metadata.get("trigger") in ("PULL", "PUSH") and not metadata.get("captureStatus")):
@@ -113,7 +120,7 @@ class Client:
             arguments.append(str(control_hz))
         help_text = self.run("shell", "cmd", "display", "agentdisplay", "help")
         if f"protocol={PROTOCOL}".encode() not in help_text.split():
-            raise RuntimeError("AgentDisplay protocol 7 required, check the guest image")
+            raise RuntimeError("AgentDisplay protocol 8 required, check the guest image")
         arguments.extend((self.policy.wire, str(self.policy.capacity)))
         if mode:
             arguments.append(mode)
@@ -130,7 +137,7 @@ class Client:
             # Release the newly allocated display even if the patched guest uses an older protocol.
             handle["adbSerial"] = self.serial
             self.release(handle)
-            raise RuntimeError("AgentDisplay protocol 7 policy mismatch")
+            raise RuntimeError("AgentDisplay protocol 8 policy mismatch")
         handle["adbSerial"] = self.serial
         handle["config"] = self.policy.describe()
         return handle
@@ -149,7 +156,7 @@ class Client:
         timeout = 15
         if operation == "pull":
             if handle.get("protocol") != PROTOCOL:
-                raise ValueError("AgentDisplay protocol 7 handle required")
+                raise ValueError("AgentDisplay protocol 8 handle required")
             timeout = max(timeout, handle["observationTimeoutMs"] / 1000 + 10)
         return self.run("shell", *self.arguments(operation, handle, *args),
                         stdin=self.auth(handle), timeout=timeout)
@@ -187,7 +194,7 @@ class Client:
             if (metadata.get("protocol") != PROTOCOL or handle.get("protocol") != PROTOCOL
                     or metadata.get("displayId") != handle["displayId"]
                     or any(metadata[k] != handle[k] for k in ("observationTimeoutMs", "encoding"))):
-                raise ValueError("Protocol 7 session settings mismatch")
+                raise ValueError("Protocol 8 session settings mismatch")
 
     def phase_command(self, handle, name, *arguments):
         metadata = json.loads(self.command(name, handle, *arguments))
@@ -328,10 +335,10 @@ def save_frame(frame, directory):
             file.write(payload)
         metadata = {**metadata, "imagePath": str(path), "hostSaveStartNs": started,
                     "hostSaveEndNs": time.monotonic_ns()}
-    if "history" in metadata:
-        metadata = {**metadata, "history": [
+    if "events" in metadata:
+        metadata = {**metadata, "events": [
             {**{k: v for k, v in item.items() if k != "text"}, "length": len(item["text"])}
-            for item in metadata["history"]]}
+            for item in metadata["events"]]}
     return metadata
 
 

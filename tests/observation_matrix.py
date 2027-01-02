@@ -1,4 +1,4 @@
-"""One attempt per case on a protocol 7 guest with the fixture installed."""
+"""One attempt per case on a protocol 8 guest with the fixture installed."""
 import argparse
 import json
 import os

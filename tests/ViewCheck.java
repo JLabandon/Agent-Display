@@ -30,6 +30,8 @@ public class ViewCheck {
                 || !first.finish() || first.signal(true, false, true) != null
                 || !"DRAWN".equals(second.signal(false, true, true))) throw new AssertionError();
         System.out.println("Frame signal ordering, failures, and isolation passed");
+        assert AgentDisplayViewPolicy.shortText("x".repeat(95) + "😀").length() == 95;
+        assert AgentDisplayViewPolicy.shortText("x".repeat(94) + "😀").length() == 96;
         for (int mask = 0; mask < 32; mask++) {
             boolean actual = AgentDisplayViewPolicy.retain((mask & 1) != 0, (mask & 2) != 0,
                     (mask & 4) != 0, (mask & 8) != 0, (mask & 16) != 0);
